@@ -53,6 +53,7 @@ model_list:
 import asyncio
 import time
 import json
+import os
 import re
 import hashlib
 from typing import Any, Dict, List, Optional, AsyncIterator, Iterator, Tuple
@@ -161,21 +162,85 @@ class ConversationCache:
         await self.set_messages(conversation_id, messages)
 
 
-def _generate_conversation_id(messages: List[Dict[str, Any]]) -> str:
+def _generate_conversation_id(
+    messages: List[Dict[str, Any]],
+    litellm_params: Optional[Dict[str, Any]] = None,
+    optional_params: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Generate a stable conversation identifier.
+
+    Priority order:
+    1. LiteLLM session identifiers passed via litellm_params/metadata
+    2. Conversation/session identifiers in optional_params
+    3. Message-level metadata (e.g., explicit conversation ids)
+    4. Fallback to hashing the first user message (legacy behaviour)
     """
-    Generate a stable conversation ID from message history.
-    Uses hash of first user message to identify conversation.
-    """
+
+    def _normalize(value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        value_str = str(value).strip()
+        return value_str or None
+
+    if litellm_params:
+        session_id = _normalize(litellm_params.get("litellm_session_id"))
+        if session_id:
+            return session_id
+
+        metadata = litellm_params.get("metadata") or {}
+        if isinstance(metadata, dict):
+            for key in ("litellm_session_id", "session_id", "chat_id"):
+                candidate = _normalize(metadata.get(key))
+                if candidate:
+                    return candidate
+
+        proxy_request = litellm_params.get("proxy_server_request") or {}
+        if isinstance(proxy_request, dict):
+            for key in ("litellm_session_id", "session_id", "chat_id"):
+                candidate = _normalize(proxy_request.get(key))
+                if candidate:
+                    return candidate
+
+        preset_key = _normalize(litellm_params.get("preset_cache_key"))
+        if preset_key:
+            return preset_key
+
+    if optional_params:
+        for key in ("conversation_id", "session_id", "chat_id", "litellm_session_id"):
+            candidate = _normalize(optional_params.get(key))
+            if candidate:
+                return candidate
+
+        meta = optional_params.get("metadata") or {}
+        if isinstance(meta, dict):
+            for key in ("conversation_id", "session_id", "chat_id", "litellm_session_id"):
+                candidate = _normalize(meta.get(key))
+                if candidate:
+                    return candidate
+
+    for msg in messages:
+        if isinstance(msg, dict):
+            meta = msg.get("metadata")
+            if isinstance(meta, dict):
+                for key in ("conversation_id", "session_id", "chat_id", "litellm_session_id"):
+                    candidate = _normalize(meta.get(key))
+                    if candidate:
+                        return candidate
+
+            explicit_id = _normalize(msg.get("id"))
+            if explicit_id:
+                return explicit_id
+
     if not messages:
         return hashlib.md5(str(time.time()).encode()).hexdigest()
-    
-    # Use first user message as conversation identifier
+
     for msg in messages:
         if msg.get("role") == "user":
-            content = str(msg.get("content", ""))
-            return hashlib.md5(content[:200].encode()).hexdigest()
-    
-    return hashlib.md5(str(messages[0]).encode()).hexdigest()
+            serialized = json.dumps(msg, default=str, sort_keys=True)
+            return hashlib.md5(serialized.encode()).hexdigest()
+
+    serialized_first = json.dumps(messages[0], default=str, sort_keys=True)
+    return hashlib.md5(serialized_first.encode()).hexdigest()
 
 
 def _extract_text(content: Any) -> str:
@@ -579,6 +644,55 @@ class PoeLLM(CustomLLM):
     def __init__(self):
         super().__init__()
         self.conversation_cache: Optional[ConversationCache] = None
+        self._redis_url: Optional[str] = None
+
+    def configure_conversation_cache(self, redis_url: Optional[str]) -> None:
+        """Initialize the shared Redis cache outside the hot path."""
+        if not REDIS_AVAILABLE:
+            self.conversation_cache = None
+            self._redis_url = None
+            return
+
+        if not redis_url:
+            if self.conversation_cache:
+                self._close_conversation_cache()
+            self.conversation_cache = None
+            self._redis_url = None
+            return
+
+        if self._redis_url == redis_url and self.conversation_cache:
+            return
+
+        if self.conversation_cache:
+            self._close_conversation_cache()
+
+        cache = ConversationCache(redis_url)
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(cache.connect())
+        except Exception as exc:
+            print(f"⚠️ Failed to initialize Redis cache: {exc}")
+        finally:
+            loop.close()
+
+        if cache.enabled:
+            self.conversation_cache = cache
+            self._redis_url = redis_url
+        else:
+            self.conversation_cache = None
+            self._redis_url = None
+
+    def _close_conversation_cache(self) -> None:
+        if not self.conversation_cache:
+            return
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(self.conversation_cache.close())
+        except Exception as exc:
+            print(f"⚠️ Failed to close Redis cache: {exc}")
+        finally:
+            loop.close()
+        self.conversation_cache = None
     
     def completion(self, *args, **kwargs) -> ModelResponse:
         """Sync wrapper around async implementation."""
@@ -597,24 +711,22 @@ class PoeLLM(CustomLLM):
             
             optional: Dict[str, Any] = (kwargs.get("optional_params") or {}).copy()
             bot_name: str = _choose_bot_name(model, optional.get("bot_name"))
-            redis_url: Optional[str] = optional.get("redis_url")
             
             if not api_key:
                 raise CustomLLMError(401, "Missing Poe api_key")
             
-            # 2. Initialize Redis cache if configured
-            if redis_url and not self.conversation_cache:
-                self.conversation_cache = ConversationCache(redis_url)
-                await self.conversation_cache.connect()
-            
-            # 3. Parse tools from optional_params
+            # 2. Parse tools from optional_params
             tools_raw = optional.get("tools", [])
             tools = _parse_tools_from_optional_params(tools_raw) if tools_raw else []
             
-            # 4. Generate conversation ID
-            conv_id = _generate_conversation_id(messages)
+            # 3. Generate conversation ID
+            conv_id = _generate_conversation_id(
+                messages,
+                kwargs.get("litellm_params"),
+                optional,
+            )
             
-            # 5. Get cached messages or use current ones
+            # 4. Get cached messages or use current ones
             cached_messages = None
             if self.conversation_cache:
                 cached_messages = await self.conversation_cache.get_messages(conv_id)
@@ -627,12 +739,12 @@ class PoeLLM(CustomLLM):
             else:
                 working_messages = messages
             
-            # 6. Inject tool schemas into messages
+            # 5. Inject tool schemas into messages
             if tools:
                 tool_prompt = _create_tool_injection_prompt(tools)
                 working_messages = _inject_tool_prompt_into_messages(working_messages, tool_prompt)
             
-            # 7. Handle thinking budget
+            # 6. Handle thinking budget
             req_thinking = optional.get("thinking")
             budget_tokens: Optional[int] = None
             if isinstance(req_thinking, dict):
@@ -642,11 +754,11 @@ class PoeLLM(CustomLLM):
                     or req_thinking.get("budget")
                 )
             
-            # 8. Convert to Poe messages
+            # 7. Convert to Poe messages
             poe_messages = _to_poe_messages(working_messages)
             _apply_thinking_budget_if_any(poe_messages, budget_tokens)
             
-            # 9. Call Poe API
+            # 8. Call Poe API
             temperature = kwargs.get("temperature")
             stop_sequences = kwargs.get("stop_sequences") or kwargs.get("stop")
             
@@ -673,16 +785,16 @@ class PoeLLM(CustomLLM):
             if not final_text:
                 raise CustomLLMError(500, "Poe returned empty response")
             
-            # 10. Parse tool calls from response
+            # 9. Parse tool calls from response
             remaining_text, tool_calls = _parse_tool_calls_from_text(final_text)
             
-            # 11. Create content blocks (Anthropic format)
+            # 10. Create content blocks (Anthropic format)
             if tool_calls:
                 content_blocks = _create_anthropic_content_blocks(remaining_text, tool_calls)
             else:
                 content_blocks = remaining_text
             
-            # 12. Cache the conversation (with original Poe response)
+            # 11. Cache the conversation (with original Poe response)
             if self.conversation_cache:
                 # Add assistant response to cache
                 await self.conversation_cache.append_message(conv_id, {
@@ -690,12 +802,12 @@ class PoeLLM(CustomLLM):
                     "content": final_text  # Store original response
                 })
             
-            # 13. Calculate tokens
+            # 12. Calculate tokens
             prompt_text = "\n".join([_extract_text(m.get("content", "")) for m in working_messages])
             prompt_tokens = _calculate_token_count(prompt_text, bot_name)
             completion_tokens = _calculate_token_count(final_text, bot_name)
             
-            # 14. Build and return response
+            # 13. Build and return response
             return _build_model_response(
                 model=model,
                 content=content_blocks,
@@ -739,21 +851,19 @@ class PoeLLM(CustomLLM):
             
             optional: Dict[str, Any] = (kwargs.get("optional_params") or {}).copy()
             bot_name: str = _choose_bot_name(model, optional.get("bot_name"))
-            redis_url: Optional[str] = optional.get("redis_url")
             
             if not api_key:
                 raise CustomLLMError(401, "Missing Poe api_key")
-            
-            # Initialize cache
-            if redis_url and not self.conversation_cache:
-                self.conversation_cache = ConversationCache(redis_url)
-                await self.conversation_cache.connect()
             
             # Parse tools and setup messages (same as non-streaming)
             tools_raw = optional.get("tools", [])
             tools = _parse_tools_from_optional_params(tools_raw) if tools_raw else []
             
-            conv_id = _generate_conversation_id(messages)
+            conv_id = _generate_conversation_id(
+                messages,
+                kwargs.get("litellm_params"),
+                optional,
+            )
             cached_messages = None
             if self.conversation_cache:
                 cached_messages = await self.conversation_cache.get_messages(conv_id)
@@ -927,7 +1037,31 @@ class PoeLLM(CustomLLM):
 poe_handler = PoeLLM()
 
 
-def register_poe_provider():
+def _discover_default_redis_url() -> Optional[str]:
+    """Try to discover a configured Redis URL for the Poe provider."""
+    model_list = getattr(litellm, "model_list", None)
+    if not isinstance(model_list, list):
+        return None
+
+    for entry in model_list:
+        if not isinstance(entry, dict):
+            continue
+        params = entry.get("litellm_params")
+        if not isinstance(params, dict):
+            continue
+
+        provider = params.get("custom_llm_provider") or params.get("provider")
+        model_value = params.get("model")
+
+        if provider == "poe" or (isinstance(model_value, str) and model_value.startswith("poe/")):
+            redis_url = params.get("redis_url")
+            if isinstance(redis_url, str) and redis_url.strip():
+                return redis_url.strip()
+
+    return None
+
+
+def register_poe_provider(redis_url: Optional[str] = None):
     """Register the Poe provider with LiteLLM."""
     if not hasattr(litellm, 'custom_provider_map') or litellm.custom_provider_map is None:
         litellm.custom_provider_map = []
@@ -936,7 +1070,15 @@ def register_poe_provider():
         isinstance(p, dict) and p.get('provider') == 'poe' 
         for p in litellm.custom_provider_map
     )
-    
+
+    resolved_redis_url = (
+        redis_url
+        or os.getenv("POE_REDIS_URL")
+        or _discover_default_redis_url()
+    )
+    if resolved_redis_url:
+        poe_handler.configure_conversation_cache(resolved_redis_url)
+
     if not already_registered:
         litellm.custom_provider_map.append({
             "provider": "poe",

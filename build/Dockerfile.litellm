@@ -3,7 +3,8 @@ FROM ghcr.io/berriai/litellm:main-latest
 
 # Install Poe client library so our provider can call Poe natively.
 # fastapi-poe is the Quora/Poe SDK that exposes get_bot_response() and ProtocolMessage. :contentReference[oaicite:2]{index=2}
-RUN pip install --no-cache-dir fastapi-poe
+# redis provides the asyncio client used by the conversation cache.
+RUN pip install --no-cache-dir fastapi-poe redis
 
 # Copy custom provider code into the container at /app/custom_providers
 # (LiteLLM runs from /app in this image.)
@@ -14,4 +15,3 @@ COPY ../src /app/custom_providers
 ENV PYTHONPATH=/app
 
 # Default command is still driven by docker-compose, so we don't set CMD here.
-
