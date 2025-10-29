@@ -1,28 +1,43 @@
 # custom_providers/poe_provider.py
 """
-Poe Provider for LiteLLM - Extended Thinking Support
+Poe Provider for LiteLLM - Extended Thinking + Tool Calling Support
 
-This custom provider enables Claude Code (and other LiteLLM clients) to use
-Poe's Claude models with extended thinking capabilities.
+This custom provider enables Claude Code CLI to work with Poe's models by:
+1. Converting thinking parameters to Poe's format
+2. Extracting and injecting tool schemas into prompts
+3. Parsing text responses to extract tool calls
+4. Converting tool calls to proper Anthropic format
+5. Caching conversation history in Redis to maintain context
+6. Handling mixed text/JSON responses from the model
 
-KEY FEATURES:
-1. Extended Thinking: Converts Claude Code's `thinking` parameter to Poe's `thinking_budget`
-2. Smart Filtering: Intelligently summarizes thinking content to save tokens
-3. Phase Detection: Classifies thinking into Analyzing, Planning, and Summary phases
-4. Code Protection: Never filters code blocks or final answers
-5. LLM-Based Detection: Optional AI model for intelligent content classification
-
-THINKING SUMMARIZATION:
-When filter_thinking=true (default), verbose thinking is condensed into key insights:
-  🔍 Analyzing: Critical observations and problem breakdown
-  📋 Planning: Step-by-step approach outline (first 3 steps)
-  ✅ Summary: What was accomplished/changed
-  💬 Answer: Final response with code/solutions
-  
-TOKEN SAVINGS:
-- Before: ~10,000 thinking tokens (full verbose reasoning)
-- After: ~500-1,000 tokens (key insights only)
-- Savings: 80-90% reduction in output tokens
+ARCHITECTURE:
+┌─────────────────┐
+│  Claude Code    │ Sends: messages + tools + thinking
+│      CLI        │ Expects: content blocks with tool_use
+└────────┬────────┘
+         │
+         ↓
+┌─────────────────┐
+│  LiteLLM Proxy  │ Routes to custom provider
+└────────┬────────┘
+         │
+         ↓
+┌─────────────────┐
+│  Poe Provider   │ 1. Extract tools from optional_params
+│  (This Code)    │ 2. Inject tool schemas into system prompt
+├─────────────────┤ 3. Get cached conversation from Redis
+│ • Tool Parsing  │ 4. Send to Poe API (text-based)
+│ • Prompt Inject │ 5. Parse response for tool calls
+│ • Response Parse│ 6. Convert to tool_use blocks
+│ • Redis Cache   │ 7. Cache original messages
+│ • Context Mgmt  │ 8. Return proper Anthropic format
+└────────┬────────┘
+         │
+         ↓
+┌─────────────────┐
+│   Poe API       │ Text-based API (no native tool support)
+│ (Claude Models) │ Returns: text that may contain JSON
+└─────────────────┘
 
 CONFIGURATION:
 model_list:
@@ -30,61 +45,405 @@ model_list:
     litellm_params:
       model: poe/Claude-Sonnet-4.5
       api_key: os.environ/POE_API_KEY
-      filter_thinking: true           # Enable/disable filtering
-      use_llm_detection: false        # Use LLM for classification (more accurate)
-      detection_model: gpt-4o-mini    # Model for classification (if enabled)
-      detection_api_key: os.environ/OPENAI_API_KEY  # API key for detection model
+      redis_url: redis://localhost:6379  # For conversation caching
+      filter_thinking: true
+      use_llm_detection: false
 """
 
 import asyncio
 import time
-from typing import Any, Dict, List, Optional, AsyncIterator, Iterator
+import json
+import re
+import hashlib
+from typing import Any, Dict, List, Optional, AsyncIterator, Iterator, Tuple
+from dataclasses import dataclass
 
 import litellm
 from litellm import CustomLLM, token_counter
 from litellm.types.utils import ModelResponse, Choices, Message, Usage, GenericStreamingChunk
 import fastapi_poe as fp  # pip install fastapi-poe
 
+# Redis for conversation caching
+try:
+    import redis.asyncio as redis
+    REDIS_AVAILABLE = True
+except ImportError:
+    REDIS_AVAILABLE = False
+    print("⚠️ redis not installed. Install with: pip install redis")
+
 
 class CustomLLMError(Exception):
-    """
-    Custom exception for LiteLLM to surface 4xx/5xx errors properly.
-    """
+    """Custom exception for LiteLLM to surface 4xx/5xx errors properly."""
     def __init__(self, status_code: int, message: str):
         super().__init__(message)
         self.status_code = status_code
         self.message = message
 
 
+@dataclass
+class ToolSchema:
+    """Compressed tool schema for prompt injection."""
+    name: str
+    type: str
+    parameters: Dict[str, Any]
+    required: List[str]
+
+
+@dataclass
+class ToolCall:
+    """Parsed tool call from model response."""
+    id: str
+    name: str
+    input: Dict[str, Any]
+
+
+class ConversationCache:
+    """Redis-based conversation cache to maintain original message context."""
+    
+    def __init__(self, redis_url: Optional[str] = None):
+        self.redis_url = redis_url
+        self.redis_client: Optional[redis.Redis] = None
+        self.enabled = REDIS_AVAILABLE and redis_url is not None
+    
+    async def connect(self):
+        """Establish Redis connection."""
+        if not self.enabled:
+            return
+        try:
+            self.redis_client = await redis.from_url(
+                self.redis_url,
+                encoding="utf-8",
+                decode_responses=True
+            )
+            await self.redis_client.ping()
+        except Exception as e:
+            print(f"⚠️ Redis connection failed: {e}. Caching disabled.")
+            self.enabled = False
+    
+    async def close(self):
+        """Close Redis connection."""
+        if self.redis_client:
+            await self.redis_client.close()
+    
+    def _make_key(self, conversation_id: str) -> str:
+        """Generate Redis key for conversation."""
+        return f"poe_conv:{conversation_id}"
+    
+    async def get_messages(self, conversation_id: str) -> Optional[List[Dict[str, Any]]]:
+        """Retrieve cached messages for a conversation."""
+        if not self.enabled or not self.redis_client:
+            return None
+        
+        try:
+            key = self._make_key(conversation_id)
+            data = await self.redis_client.get(key)
+            if data:
+                return json.loads(data)
+        except Exception as e:
+            print(f"⚠️ Redis get failed: {e}")
+        return None
+    
+    async def set_messages(self, conversation_id: str, messages: List[Dict[str, Any]], ttl: int = 86400):
+        """Cache messages for a conversation (default TTL: 24 hours)."""
+        if not self.enabled or not self.redis_client:
+            return
+        
+        try:
+            key = self._make_key(conversation_id)
+            await self.redis_client.setex(key, ttl, json.dumps(messages))
+        except Exception as e:
+            print(f"⚠️ Redis set failed: {e}")
+    
+    async def append_message(self, conversation_id: str, message: Dict[str, Any]):
+        """Append a new message to cached conversation."""
+        messages = await self.get_messages(conversation_id) or []
+        messages.append(message)
+        await self.set_messages(conversation_id, messages)
+
+
+def _generate_conversation_id(messages: List[Dict[str, Any]]) -> str:
+    """
+    Generate a stable conversation ID from message history.
+    Uses hash of first user message to identify conversation.
+    """
+    if not messages:
+        return hashlib.md5(str(time.time()).encode()).hexdigest()
+    
+    # Use first user message as conversation identifier
+    for msg in messages:
+        if msg.get("role") == "user":
+            content = str(msg.get("content", ""))
+            return hashlib.md5(content[:200].encode()).hexdigest()
+    
+    return hashlib.md5(str(messages[0]).encode()).hexdigest()
+
+
 def _extract_text(content: Any) -> str:
     """
-    Claude / Anthropic-style messages sometimes send:
-        content=[{"type":"text","text":"..."}]
-    We collapse that to a single string for Poe.
+    Extract text from various content formats.
+    Handles: string, list of content blocks, Anthropic-style messages.
     """
     if isinstance(content, str):
         return content
     if isinstance(content, list):
         parts: List[str] = []
         for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                parts.append(block.get("text") or "")
+            if isinstance(block, dict):
+                if block.get("type") == "text":
+                    parts.append(block.get("text", ""))
+                elif block.get("type") == "tool_result":
+                    # Include tool results in context
+                    parts.append(f"[Tool Result: {block.get('content', '')}]")
         if parts:
             return "\n".join(parts)
         return str(content)
     return str(content)
 
 
+def _parse_tools_from_optional_params(tools: List[Dict[str, Any]]) -> List[ToolSchema]:
+    """
+    Parse tools from optional_params and create compressed schemas.
+    
+    Input: Full Anthropic tool definition with descriptions
+    Output: Compressed schema without verbose descriptions
+    """
+    parsed_tools = []
+    
+    for tool in tools:
+        if tool.get("type") != "function":
+            continue
+        
+        func = tool.get("function", {})
+        name = func.get("name", "")
+        parameters = func.get("parameters", {})
+        
+        if not name:
+            continue
+        
+        # Extract only essential parameter info (no descriptions)
+        compressed_params = {
+            "type": parameters.get("type", "object"),
+            "properties": {}
+        }
+        
+        props = parameters.get("properties", {})
+        for prop_name, prop_def in props.items():
+            compressed_params["properties"][prop_name] = {
+                "type": prop_def.get("type", "string")
+            }
+            # Keep enum if present (important for validation)
+            if "enum" in prop_def:
+                compressed_params["properties"][prop_name]["enum"] = prop_def["enum"]
+        
+        parsed_tools.append(ToolSchema(
+            name=name,
+            type="function",
+            parameters=compressed_params,
+            required=parameters.get("required", [])
+        ))
+    
+    return parsed_tools
+
+
+def _create_tool_injection_prompt(tools: List[ToolSchema]) -> str:
+    """
+    Create a system prompt that injects tool schemas and instructs
+    the model to output JSON function calls.
+    """
+    if not tools:
+        return ""
+    
+    tools_json = [
+        {
+            "name": t.name,
+            "type": t.type,
+            "parameters": t.parameters,
+            "required": t.required
+        }
+        for t in tools
+    ]
+    
+    prompt = f"""# Available Tools
+
+You have access to the following tools that can perform actions:
+
+{json.dumps(tools_json, indent=2)}
+
+# Response Format
+
+When you need to use a tool, respond with a JSON object in this EXACT format:
+
+{{
+  "type": "tool_use",
+  "id": "call_<random_string>",
+  "name": "<tool_name>",
+  "input": {{
+    "param1": "value1",
+    "param2": "value2"
+  }}
+}}
+
+CRITICAL RULES:
+1. If you need to use a tool, output ONLY the JSON object, nothing else
+2. You can output multiple tool calls by using multiple JSON objects separated by newlines
+3. If you want to respond with text AND use a tool, output the text first, then the JSON on a new line
+4. Always use "type": "tool_use" (not "function_call" or "tool_call")
+5. Generate unique IDs like "call_abc123" for each tool use
+6. The "input" field must match the tool's parameter schema exactly
+
+# Examples
+
+Example 1 - Text only (no tools):
+I'll help you with that. Here's my analysis...
+
+Example 2 - Tool only:
+{{"type": "tool_use", "id": "call_001", "name": "Write", "input": {{"file_path": "/path/to/file.txt", "content": "Hello"}}}}
+
+Example 3 - Text then tool:
+I'll create that file for you.
+{{"type": "tool_use", "id": "call_002", "name": "Write", "input": {{"file_path": "/path/to/file.txt", "content": "Hello"}}}}
+
+Example 4 - Multiple tools:
+{{"type": "tool_use", "id": "call_003", "name": "Read", "input": {{"file_path": "/path/to/file.txt"}}}}
+{{"type": "tool_use", "id": "call_004", "name": "Write", "input": {{"file_path": "/path/to/output.txt", "content": "Result"}}}}
+
+---
+
+"""
+    return prompt
+
+
+def _parse_tool_calls_from_text(text: str) -> Tuple[str, List[ToolCall]]:
+    """
+    Parse tool calls from mixed text/JSON response.
+    
+    Returns:
+        (remaining_text, tool_calls) where remaining_text has tool JSON removed
+    """
+    tool_calls = []
+    remaining_lines = []
+    
+    lines = text.split('\n')
+    i = 0
+    
+    while i < len(lines):
+        line = lines[i].strip()
+        
+        # Try to parse as JSON
+        if line.startswith('{') and '"type"' in line and '"tool_use"' in line:
+            try:
+                # Try single-line JSON
+                tool_data = json.loads(line)
+                if tool_data.get("type") == "tool_use":
+                    tool_calls.append(ToolCall(
+                        id=tool_data.get("id", f"call_{int(time.time())}"),
+                        name=tool_data.get("name", ""),
+                        input=tool_data.get("input", {})
+                    ))
+                    i += 1
+                    continue
+            except json.JSONDecodeError:
+                # Maybe multi-line JSON, try to accumulate
+                json_lines = [line]
+                i += 1
+                brace_count = line.count('{') - line.count('}')
+                
+                while i < len(lines) and brace_count > 0:
+                    json_lines.append(lines[i])
+                    brace_count += lines[i].count('{') - lines[i].count('}')
+                    i += 1
+                
+                try:
+                    tool_data = json.loads('\n'.join(json_lines))
+                    if tool_data.get("type") == "tool_use":
+                        tool_calls.append(ToolCall(
+                            id=tool_data.get("id", f"call_{int(time.time())}"),
+                            name=tool_data.get("name", ""),
+                            input=tool_data.get("input", {})
+                        ))
+                        continue
+                except json.JSONDecodeError:
+                    # Not valid JSON, treat as text
+                    remaining_lines.extend(json_lines)
+                    continue
+        
+        # Not a tool call, keep as text
+        if line:  # Skip empty lines between tool calls
+            remaining_lines.append(lines[i])
+        i += 1
+    
+    remaining_text = '\n'.join(remaining_lines).strip()
+    return remaining_text, tool_calls
+
+
+def _create_anthropic_content_blocks(text: str, tool_calls: List[ToolCall]) -> List[Dict[str, Any]]:
+    """
+    Create Anthropic-style content blocks from text and tool calls.
+    
+    Format: [{"type": "text", "text": "..."}, {"type": "tool_use", "id": "...", "name": "...", "input": {...}}]
+    """
+    blocks = []
+    
+    # Add text block if there's any text
+    if text:
+        blocks.append({
+            "type": "text",
+            "text": text
+        })
+    
+    # Add tool_use blocks
+    for tool_call in tool_calls:
+        blocks.append({
+            "type": "tool_use",
+            "id": tool_call.id,
+            "name": tool_call.name,
+            "input": tool_call.input
+        })
+    
+    return blocks
+
+
+def _extract_tool_results_from_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Extract tool_result blocks from client messages and format them for Poe.
+    
+    Claude Code CLI sends tool results as:
+    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "...", "content": "..."}]}
+    
+    We need to convert this to text for Poe.
+    """
+    poe_messages = []
+    
+    for msg in messages:
+        role = msg.get("role", "user")
+        content = msg.get("content", "")
+        
+        # Check if content contains tool_result blocks
+        if isinstance(content, list):
+            text_parts = []
+            for block in content:
+                if isinstance(block, dict):
+                    if block.get("type") == "tool_result":
+                        tool_id = block.get("tool_use_id", "unknown")
+                        result_content = block.get("content", "")
+                        text_parts.append(f"[Tool Result for {tool_id}]: {result_content}")
+                    elif block.get("type") == "text":
+                        text_parts.append(block.get("text", ""))
+            content = "\n".join(text_parts)
+        
+        poe_messages.append({"role": role, "content": str(content)})
+    
+    return poe_messages
+
+
 def _to_poe_messages(messages: List[Dict[str, Any]]) -> List[fp.ProtocolMessage]:
     """
-    Convert OpenAI/Anthropic-style chat messages:
-      [{"role":"user","content":"..."}]
-    into Poe ProtocolMessage objects.
-    
-    Maps roles: assistant -> bot (Poe's convention)
+    Convert OpenAI/Anthropic-style chat messages to Poe ProtocolMessage objects.
+    Handles tool_result blocks from Claude Code CLI.
     """
     poe_msgs: List[fp.ProtocolMessage] = []
-    for m in messages or []:
+    
+    for m in messages:
         role = m.get("role", "user")
         
         # Map assistant -> bot for Poe compatibility
@@ -106,17 +465,10 @@ def _apply_thinking_budget_if_any(
     poe_messages: List[fp.ProtocolMessage],
     budget_tokens: Optional[int],
 ) -> None:
-    """
-    Claude Code sends `thinking: {"type":"enabled","budget_tokens": N}`.
-    Poe wants that as `parameters={"thinking_budget": N}` on the *user* message.
-    We patch the last user message with validation.
-    
-    NOTE: This only works with Poe Python SDK (fastapi_poe), NOT with v1/chat/completions API.
-    """
+    """Apply thinking_budget to the last user message."""
     if not budget_tokens or budget_tokens <= 0:
         return
     
-    # Validate and cap budget at reasonable maximum (Poe supports up to ~32k for Claude models)
     budget_tokens = min(int(budget_tokens), 32000)
     
     for i in range(len(poe_messages) - 1, -1, -1):
@@ -131,18 +483,37 @@ def _apply_thinking_budget_if_any(
             break
 
 
-def _choose_bot_name(model: str, override_name: Optional[str]) -> str:
+def _inject_tool_prompt_into_messages(
+    messages: List[Dict[str, Any]],
+    tool_prompt: str
+) -> List[Dict[str, Any]]:
     """
-    Figure out which Poe bot to call.
-
-    Convention:
-    - In LiteLLM config you might set:
-        model: "poe/Claude-Sonnet-4.5"
-      We'll parse after the slash.
-    - Or you can explicitly provide bot_name in the model's config.
+    Inject tool schemas into the conversation.
+    Adds a system message or prepends to first user message.
+    """
+    if not tool_prompt:
+        return messages
     
-    Note: bot_name does NOT affect token usage - it's just a routing identifier.
-    """
+    modified_messages = messages.copy()
+    
+    # Check if there's already a system message
+    if modified_messages and modified_messages[0].get("role") == "system":
+        # Append to existing system message
+        modified_messages[0]["content"] = (
+            str(modified_messages[0].get("content", "")) + "\n\n" + tool_prompt
+        )
+    else:
+        # Prepend new system message
+        modified_messages.insert(0, {
+            "role": "system",
+            "content": tool_prompt
+        })
+    
+    return modified_messages
+
+
+def _choose_bot_name(model: str, override_name: Optional[str]) -> str:
+    """Figure out which Poe bot to call."""
     if override_name:
         return override_name
     if isinstance(model, str) and "/" in model:
@@ -152,28 +523,30 @@ def _choose_bot_name(model: str, override_name: Optional[str]) -> str:
 
 
 def _calculate_token_count(text: str, bot_name: str) -> int:
-    """
-    Use LiteLLM's token_counter with the bot name directly.
-    LiteLLM will handle model mapping internally.
-    """
+    """Use LiteLLM's token_counter with the bot name directly."""
     try:
         return token_counter(model=bot_name, text=text)
     except Exception:
-        # Fallback: rough estimation if token_counter fails
         return max(1, len(text) // 4)
 
 
 def _build_model_response(
     model: str,
-    content: str,
+    content: Any,
     prompt_tokens: int,
     completion_tokens: int,
     finish_reason: str = "stop",
 ) -> ModelResponse:
     """
-    Manually construct a ModelResponse object without making an API call.
-    This avoids the cost of calling litellm.acompletion() with mock_response.
+    Manually construct a ModelResponse object.
+    Content can be string or list of content blocks (for tool calls).
     """
+    # Handle content blocks (for tool calls)
+    if isinstance(content, list):
+        message_content = content
+    else:
+        message_content = str(content)
+    
     return ModelResponse(
         id=f"poe-{int(time.time())}",
         choices=[
@@ -181,7 +554,7 @@ def _build_model_response(
                 finish_reason=finish_reason,
                 index=0,
                 message=Message(
-                    content=content,
+                    content=message_content,
                     role="assistant",
                 ),
             )
@@ -198,264 +571,68 @@ def _build_model_response(
     )
 
 
-async def _llm_detect_content_type(
-    text: str,
-    detection_model: str,
-    detection_api_key: str
-) -> Dict[str, Any]:
-    """
-    Use an LLM to classify the content type and extract key information.
-    
-    Returns:
-        {
-            "type": "analyzing" | "planning" | "summary" | "answer" | "code",
-            "should_include": bool,
-            "summary": str (key insight if should be included)
-        }
-    """
-    try:
-        system_prompt = """You are a content classifier for AI responses. Classify the given text into one of these categories:
-
-1. **analyzing**: Initial thinking, problem breakdown, observations (e.g., "Let me think...", "I notice that...")
-2. **planning**: Step-by-step approach, strategy outline (e.g., "Step 1:", "My plan is...")
-3. **summary**: Final recap of what was done (e.g., "I've completed...", "I modified...")
-4. **answer**: Final response with solutions, explanations, or results
-5. **code**: Code blocks, code snippets, or technical implementation
-
-For thinking content (analyzing/planning/summary), extract only the KEY insight in 1-2 sentences.
-For answer/code content, always include it fully.
-
-Respond in JSON format:
-{
-    "type": "analyzing|planning|summary|answer|code",
-    "should_include": true/false,
-    "summary": "brief key insight (for thinking) or empty string (for answer/code)"
-}
-
-Rules:
-- analyzing/planning: Include only if it contains critical insights. Most verbose thinking should be filtered.
-- summary: Always include - it's the final recap
-- answer/code: Always include - this is the actual response
-- If text contains code syntax (```, def, class, function, etc.), classify as "code" and always include
-- Summaries should be max 150 chars and start with emoji: 🔍 (analyzing), 📋 (planning), ✅ (summary), max 1000 chars for the final summaries but not for analyzing or plainning
-"""
-
-        response = await litellm.acompletion(
-            model=detection_model,
-            api_key=detection_api_key,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"Classify this text:\n\n{text[:1000]}"}  # Limit to 1000 chars for efficiency
-            ],
-            temperature=0,
-            max_tokens=200,
-        )
-        
-        result_text = response.choices[0].message.content.strip()
-        
-        # Try to parse JSON response
-        import json
-        result = json.loads(result_text)
-        
-        return {
-            "type": result.get("type", "answer"),
-            "should_include": result.get("should_include", True),
-            "summary": result.get("summary", "")
-        }
-    
-    except Exception as e:
-        print(f"⚠️ LLM detection failed: {e}, falling back to heuristic")
-        # Fallback to heuristic detection
-        phase = _detect_thinking_phase(text)
-        if phase:
-            return {
-                "type": phase,
-                "should_include": False,  # Conservative: filter by default
-                "summary": ""
-            }
-        return {
-            "type": "answer",
-            "should_include": True,
-            "summary": ""
-        }
-
-
-def _detect_thinking_phase(text: str) -> Optional[str]:
-    """
-    Heuristic-based detection of thinking phase.
-    Returns: "analyzing", "planning", "summary", or None if not thinking.
-    
-    This is the fallback when LLM detection is disabled.
-    """
-    if not text or len(text.strip()) < 5:
-        return None
-    
-    text_lower = text.lower().strip()
-    
-    # Check if this looks like code (avoid false positives)
-    code_indicators = [
-        "```", "def ", "class ", "function ", "const ", "let ", "var ",
-        "import ", "from ", "#include", "public ", "private ", "void ",
-        "int ", "string ", "return ", "=>", "async ", "await ",
-        "if (", "for (", "while (", "switch (", "case ", "break;",
-    ]
-    
-    # Count code indicators
-    code_count = sum(1 for indicator in code_indicators if indicator in text)
-    
-    # If it contains multiple code syntax elements, it's likely code, not thinking
-    if code_count >= 2:
-        #  if not any(word in text_lower for word in ["thinking", "let me", "i need to", "i'll", "i should", "analyzing"]):
-        return None
-    
-    # Phase 1: Analyzing/Initial thinking
-    analyzing_indicators = [
-        "thinking...", "let me think", "let me analyze", "analyzing",
-        "i need to understand", "first, i need to", "i should examine",
-        "looking at", "considering", "let me break this down",
-        "i see that", "i notice", "the problem is", "the issue is",
-    ]
-    
-    # Phase 2: Planning (numbered steps, strategies)
-    planning_indicators = [
-        "let me plan:", "here's my approach:", "strategy:",
-        "step 1:", "step 2:", "step 3:",
-        "i'll need to", "my plan is", "i'll start by",
-        "the approach will be", "i'll follow these steps",
-    ]
-    
-    # Phase 3: Summary (final recap)
-    summary_indicators = [
-        "i've ", "i have ", "i completed", "i modified", 
-        "i created", "i updated", "i fixed", "i added",
-        "i changed", "i replaced", "i implemented",
-        "done", "finished", "completed",
-    ]
-    
-    # Check for analyzing phase
-    if any(indicator in text_lower for indicator in analyzing_indicators):
-        return "analyzing"
-    
-    # Check for planning phase  
-    if any(indicator in text_lower for indicator in planning_indicators):
-        return "planning"
-    
-    # Check for summary phase
-    if any(indicator in text_lower for indicator in summary_indicators):
-        return "summary"
-    
-    return None
-
-
-def _summarize_thinking_chunk(text: str, phase: str) -> str:
-    """
-    Summarize a thinking chunk into a concise key message.
-    Only extracts the most important insight based on phase.
-    """
-    text = text.strip()
-    if not text:
-        return ""
-    
-    # Extract sentences
-    sentences = [s.strip() for s in text.replace('\n', ' ').split('.') if s.strip() and len(s.strip()) > 10]
-    
-    if phase == "analyzing":
-        # Look for key insights in analysis
-        for sent in sentences:
-            sent_lower = sent.lower()
-            if any(word in sent_lower for word in ["key", "important", "critical", "main", "issue", "problem", "observe", "notice"]):
-                truncated = sent[:150] + "..." if len(sent) > 150 else sent
-                return f"🔍 {truncated}"
-        # Return first substantial sentence
-        if sentences:
-            truncated = sentences[0][:150] + "..." if len(sentences[0]) > 150 else sentences[0]
-            return f"🔍 {truncated}"
-    
-    elif phase == "planning":
-        # Extract the plan outline
-        plan_lines = []
-        for line in text.split('\n'):
-            line = line.strip()
-            if any(line.startswith(prefix) for prefix in ["1.", "2.", "3.", "Step 1", "Step 2", "Step 3"]) or \
-               any(marker in line.lower() for marker in ["first,", "next,", "then,", "finally,"]):
-                plan_lines.append(line[:100])
-                if len(plan_lines) >= 3:
-                    break
-        
-        if plan_lines:
-            return "📋 Plan: " + " → ".join(plan_lines)
-        
-        # Fallback: return key planning sentence
-        for sent in sentences:
-            if any(word in sent.lower() for word in ["plan", "approach", "strategy", "will", "need to"]):
-                truncated = sent[:150] + "..." if len(sent) > 150 else sent
-                return f"📋 {truncated}"
-    
-    elif phase == "summary":
-        # Extract what was accomplished
-        for sent in sentences:
-            sent_lower = sent.lower()
-            if any(word in sent_lower for word in ["completed", "modified", "created", "updated", "fixed", "added", "changed", "replaced", "implemented"]):
-                truncated = sent[:150] + "..." if len(sent) > 150 else sent
-                return f"✅ {truncated}"
-        
-        if sentences:
-            truncated = sentences[0][:150] + "..." if len(sentences[0]) > 150 else sentences[0]
-            return f"✅ {truncated}"
-    
-    return ""
-
-
-def debug_kwargs(**kwargs):
-    """Debug helper to print kwargs structure."""
-    lines = [f'  {k} = {repr(v)}' for k, v in kwargs.items()]
-    print("kwargs = {\n" + ",\n".join(lines) + "\n}")
-
-
 class PoeLLM(CustomLLM):
     """
-    Custom provider that:
-    - Uses fastapi_poe SDK (the ONLY way to pass thinking_budget)
-    - Reads credentials from LiteLLM top-level kwargs
-    - Converts Claude Code's `thinking` to Poe's `thinking_budget`
-    - Supports streaming via astreaming() method
-    - Optional LLM-based content classification for accurate filtering
-    - Handles errors gracefully
-    - Maps roles correctly (assistant -> bot)
-    - Uses LiteLLM's token_counter for accurate token counting
-    - Manually constructs ModelResponse to avoid extra API calls
+    Custom provider with full tool calling support and conversation caching.
     """
-
+    
+    def __init__(self):
+        super().__init__()
+        self.conversation_cache: Optional[ConversationCache] = None
+    
     def completion(self, *args, **kwargs) -> ModelResponse:
         """Sync wrapper around async implementation."""
         return asyncio.run(self.acompletion(*args, **kwargs))
-
+    
     async def acompletion(self, *args, **kwargs) -> ModelResponse:
         """
-        Async non-streaming completion.
-        Uses fastapi_poe SDK which is the ONLY way to support thinking_budget.
+        Async non-streaming completion with tool calling support.
         """
         try:
-            # 1. Extract standard parameters
+            # 1. Extract parameters
             model: str = kwargs.get("model", "")
             messages: List[Dict[str, Any]] = kwargs.get("messages", []) or []
-            
-            # 2. Extract Poe-specific config
             api_key: Optional[str] = kwargs.get("api_key")
             base_url: Optional[str] = kwargs.get("api_base") or "https://api.poe.com/bot/"
             
-            # Get optional_params for custom parameters
             optional: Dict[str, Any] = (kwargs.get("optional_params") or {}).copy()
             bot_name: str = _choose_bot_name(model, optional.get("bot_name"))
-            filter_thinking: bool = optional.get("filter_thinking", True)
-
+            redis_url: Optional[str] = optional.get("redis_url")
+            
             if not api_key:
-                raise CustomLLMError(
-                    status_code=401,
-                    message="Missing Poe api_key in model config (litellm_params.api_key).",
-                )
-
-            # 3. Handle thinking budget
+                raise CustomLLMError(401, "Missing Poe api_key")
+            
+            # 2. Initialize Redis cache if configured
+            if redis_url and not self.conversation_cache:
+                self.conversation_cache = ConversationCache(redis_url)
+                await self.conversation_cache.connect()
+            
+            # 3. Parse tools from optional_params
+            tools_raw = optional.get("tools", [])
+            tools = _parse_tools_from_optional_params(tools_raw) if tools_raw else []
+            
+            # 4. Generate conversation ID
+            conv_id = _generate_conversation_id(messages)
+            
+            # 5. Get cached messages or use current ones
+            cached_messages = None
+            if self.conversation_cache:
+                cached_messages = await self.conversation_cache.get_messages(conv_id)
+            
+            if cached_messages:
+                # Append only the latest user message to cached context
+                if messages and messages[-1].get("role") == "user":
+                    cached_messages.append(messages[-1])
+                working_messages = cached_messages
+            else:
+                working_messages = messages
+            
+            # 6. Inject tool schemas into messages
+            if tools:
+                tool_prompt = _create_tool_injection_prompt(tools)
+                working_messages = _inject_tool_prompt_into_messages(working_messages, tool_prompt)
+            
+            # 7. Handle thinking budget
             req_thinking = optional.get("thinking")
             budget_tokens: Optional[int] = None
             if isinstance(req_thinking, dict):
@@ -464,74 +641,76 @@ class PoeLLM(CustomLLM):
                     or req_thinking.get("budget_token")
                     or req_thinking.get("budget")
                 )
-                if budget_tokens:
-                    print(f"🧠 Starting extended thinking with budget: {budget_tokens} tokens\n")
-
-            # 4. Convert messages and apply thinking budget
-            poe_messages: List[fp.ProtocolMessage] = _to_poe_messages(messages)
+            
+            # 8. Convert to Poe messages
+            poe_messages = _to_poe_messages(working_messages)
             _apply_thinking_budget_if_any(poe_messages, budget_tokens)
-
-            # 5. Extract additional parameters
+            
+            # 9. Call Poe API
             temperature = kwargs.get("temperature")
             stop_sequences = kwargs.get("stop_sequences") or kwargs.get("stop")
-
-            # 6. Calculate prompt tokens
-            prompt_text = "\n".join([_extract_text(m.get("content", "")) for m in messages])
-            prompt_tokens = _calculate_token_count(prompt_text, bot_name)
-
-            # 7. Make Poe API request
+            
+            poe_kwargs = {
+                "messages": poe_messages,
+                "bot_name": bot_name,
+                "api_key": api_key,
+                "base_url": base_url,
+            }
+            
+            if temperature is not None:
+                poe_kwargs["temperature"] = temperature
+            if stop_sequences is not None:
+                poe_kwargs["stop_sequences"] = stop_sequences
+            
             final_text = ""
             try:
-                poe_kwargs = {
-                    "messages": poe_messages,
-                    "bot_name": bot_name,
-                    "api_key": api_key,
-                    "base_url": base_url,
-                }
-                
-                if temperature is not None:
-                    poe_kwargs["temperature"] = temperature
-                if stop_sequences is not None:
-                    poe_kwargs["stop_sequences"] = stop_sequences
-
                 async for part in fp.get_bot_response(**poe_kwargs):
                     if getattr(part, "text", None):
                         final_text += part.text
-
             except Exception as e:
-                raise CustomLLMError(
-                    status_code=500,
-                    message=f"Poe API error: {str(e)}"
-                )
-
+                raise CustomLLMError(500, f"Poe API error: {str(e)}")
+            
             if not final_text:
-                raise CustomLLMError(
-                    status_code=500,
-                    message="Poe returned empty response"
-                )
-
-            # 8. Calculate completion tokens
+                raise CustomLLMError(500, "Poe returned empty response")
+            
+            # 10. Parse tool calls from response
+            remaining_text, tool_calls = _parse_tool_calls_from_text(final_text)
+            
+            # 11. Create content blocks (Anthropic format)
+            if tool_calls:
+                content_blocks = _create_anthropic_content_blocks(remaining_text, tool_calls)
+            else:
+                content_blocks = remaining_text
+            
+            # 12. Cache the conversation (with original Poe response)
+            if self.conversation_cache:
+                # Add assistant response to cache
+                await self.conversation_cache.append_message(conv_id, {
+                    "role": "assistant",
+                    "content": final_text  # Store original response
+                })
+            
+            # 13. Calculate tokens
+            prompt_text = "\n".join([_extract_text(m.get("content", "")) for m in working_messages])
+            prompt_tokens = _calculate_token_count(prompt_text, bot_name)
             completion_tokens = _calculate_token_count(final_text, bot_name)
-
-            # 9. Build and return response
+            
+            # 14. Build and return response
             return _build_model_response(
                 model=model,
-                content=final_text,
+                content=content_blocks,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
-                finish_reason="stop",
+                finish_reason="tool_use" if tool_calls else "stop",
             )
-
+        
         except CustomLLMError:
             raise
         except Exception as e:
-            raise CustomLLMError(
-                status_code=500,
-                message=f"Unexpected error in Poe provider: {str(e)}"
-            )
-
+            raise CustomLLMError(500, f"Unexpected error: {str(e)}")
+    
     def streaming(self, *args, **kwargs) -> Iterator[GenericStreamingChunk]:
-        """Sync streaming wrapper around async implementation."""
+        """Sync streaming wrapper."""
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         
@@ -545,33 +724,52 @@ class PoeLLM(CustomLLM):
                     break
         finally:
             loop.close()
-
+    
     async def astreaming(self, *args, **kwargs) -> AsyncIterator[GenericStreamingChunk]:
         """
-        Async streaming completion with intelligent content filtering.
+        Async streaming completion with tool calling support.
+        Note: Tool calls are only emitted once complete (can't stream partial JSON).
         """
         try:
-            # 1. Extract parameters
+            # Extract parameters (same as non-streaming)
             model: str = kwargs.get("model", "")
             messages: List[Dict[str, Any]] = kwargs.get("messages", []) or []
             api_key: Optional[str] = kwargs.get("api_key")
             base_url: Optional[str] = kwargs.get("api_base") or "https://api.poe.com/bot/"
             
-            # Get optional_params
             optional: Dict[str, Any] = (kwargs.get("optional_params") or {}).copy()
             bot_name: str = _choose_bot_name(model, optional.get("bot_name"))
-            filter_thinking: bool = optional.get("filter_thinking", True)
-            use_llm_detection: bool = optional.get("use_llm_detection", False)
-            detection_model: str = optional.get("detection_model", "gpt-4o-mini")
-            detection_api_key: Optional[str] = optional.get("detection_api_key")
-
+            redis_url: Optional[str] = optional.get("redis_url")
+            
             if not api_key:
-                raise CustomLLMError(
-                    status_code=401,
-                    message="Missing Poe api_key in model config."
-                )
-
-            # 2. Handle thinking budget
+                raise CustomLLMError(401, "Missing Poe api_key")
+            
+            # Initialize cache
+            if redis_url and not self.conversation_cache:
+                self.conversation_cache = ConversationCache(redis_url)
+                await self.conversation_cache.connect()
+            
+            # Parse tools and setup messages (same as non-streaming)
+            tools_raw = optional.get("tools", [])
+            tools = _parse_tools_from_optional_params(tools_raw) if tools_raw else []
+            
+            conv_id = _generate_conversation_id(messages)
+            cached_messages = None
+            if self.conversation_cache:
+                cached_messages = await self.conversation_cache.get_messages(conv_id)
+            
+            if cached_messages:
+                if messages and messages[-1].get("role") == "user":
+                    cached_messages.append(messages[-1])
+                working_messages = cached_messages
+            else:
+                working_messages = messages
+            
+            if tools:
+                tool_prompt = _create_tool_injection_prompt(tools)
+                working_messages = _inject_tool_prompt_into_messages(working_messages, tool_prompt)
+            
+            # Handle thinking
             req_thinking = optional.get("thinking")
             budget_tokens: Optional[int] = None
             if isinstance(req_thinking, dict):
@@ -580,17 +778,14 @@ class PoeLLM(CustomLLM):
                     or req_thinking.get("budget_token")
                     or req_thinking.get("budget")
                 )
-                if budget_tokens:
-                    print(f"🧠 Extended thinking enabled: {budget_tokens} tokens\n")
-
-            poe_messages: List[fp.ProtocolMessage] = _to_poe_messages(messages)
+            
+            poe_messages = _to_poe_messages(working_messages)
             _apply_thinking_budget_if_any(poe_messages, budget_tokens)
-
-            # 3. Extract parameters
+            
+            # Stream from Poe
             temperature = kwargs.get("temperature")
             stop_sequences = kwargs.get("stop_sequences") or kwargs.get("stop")
-
-            # 4. Stream from Poe
+            
             poe_kwargs = {
                 "messages": poe_messages,
                 "bot_name": bot_name,
@@ -602,146 +797,111 @@ class PoeLLM(CustomLLM):
                 poe_kwargs["temperature"] = temperature
             if stop_sequences is not None:
                 poe_kwargs["stop_sequences"] = stop_sequences
-
-            # State tracking
+            
             full_text = ""
-            thinking_summaries = []
-            current_thinking_buffer = ""
-            last_phase = None
-            in_code_block = False
+            text_buffer = ""
             
             try:
                 async for part in fp.get_bot_response(**poe_kwargs):
                     if getattr(part, "text", None):
                         chunk_text = part.text
                         full_text += chunk_text
+                        text_buffer += chunk_text
                         
-                        # Track code blocks
-                        if "```" in chunk_text:
-                            in_code_block = not in_code_block
+                        # Check if we might be entering a tool call (starting with {)
+                        if '{' in text_buffer and '"type"' not in text_buffer:
+                            # Buffer until we have complete JSON or confirm it's just text
+                            continue
                         
-                        should_send = True
-                        summarized_text = chunk_text
-                        
-                        # Apply filtering if enabled
-                        if budget_tokens and filter_thinking and not in_code_block:
-                            # Use LLM detection if enabled
-                            if use_llm_detection and detection_api_key:
-                                if len(current_thinking_buffer + chunk_text) > 200:  # Buffer enough text
-                                    detection = await _llm_detect_content_type(
-                                        current_thinking_buffer + chunk_text,
-                                        detection_model,
-                                        detection_api_key
-                                    )
-                                    
-                                    content_type = detection["type"]
-                                    should_include = detection["should_include"]
-                                    summary = detection["summary"]
-                                    
-                                    if content_type in ["analyzing", "planning", "summary"]:
-                                        if should_include and summary:
-                                            # Send summary
-                                            if summary not in thinking_summaries:
-                                                thinking_summaries.append(summary)
-                                                summarized_text = summary + "\n"
-                                                should_send = True
-                                        else:
-                                            should_send = False
-                                        current_thinking_buffer = ""
-                                    else:
-                                        # answer or code - send normally
-                                        if current_thinking_buffer:
-                                            current_thinking_buffer = ""
-                                        should_send = True
-                                else:
-                                    # Accumulate more text
-                                    current_thinking_buffer += chunk_text
-                                    should_send = False
-                            else:
-                                # Use heuristic detection
-                                phase = _detect_thinking_phase(chunk_text)
+                        # If buffer contains complete tool call, parse it
+                        if '"type"' in text_buffer and '"tool_use"' in text_buffer:
+                            # Try to parse tool calls
+                            remaining, tool_calls = _parse_tool_calls_from_text(text_buffer)
+                            
+                            if tool_calls:
+                                # Emit remaining text first
+                                if remaining:
+                                    yield {
+                                        "text": remaining,
+                                        "is_finished": False,
+                                        "finish_reason": None,
+                                        "usage": None,
+                                        "index": 0,
+                                        "tool_use": None,
+                                    }
                                 
-                                if phase:
-                                    current_thinking_buffer += chunk_text
-                                    
-                                    if (phase != last_phase and current_thinking_buffer and last_phase) or len(current_thinking_buffer) > 500:
-                                        summary = _summarize_thinking_chunk(current_thinking_buffer, last_phase or phase)
-                                        if summary and summary not in thinking_summaries:
-                                            thinking_summaries.append(summary)
-                                            summarized_text = summary + "\n"
-                                            current_thinking_buffer = chunk_text
-                                            should_send = True
-                                        else:
-                                            should_send = False
-                                    else:
-                                        should_send = False
-                                    
-                                    last_phase = phase
-                                else:
-                                    # Not thinking - flush buffer if any
-                                    if current_thinking_buffer:
-                                        summary = _summarize_thinking_chunk(current_thinking_buffer, last_phase or "analyzing")
-                                        if summary and summary not in thinking_summaries:
-                                            thinking_summaries.append(summary)
-                                            yield {
-                                                "text": summary + "\n\n",
-                                                "is_finished": False,
-                                                "finish_reason": None,
-                                                "usage": None,
-                                                "index": 0,
-                                                "tool_use": None,
-                                            }
-                                        current_thinking_buffer = ""
-                                        last_phase = None
-                                    
-                                    summarized_text = chunk_text
+                                # Emit tool calls
+                                for tc in tool_calls:
+                                    yield {
+                                        "text": "",
+                                        "is_finished": False,
+                                        "finish_reason": None,
+                                        "usage": None,
+                                        "index": 0,
+                                        "tool_use": {
+                                            "id": tc.id,
+                                            "type": "tool_use",
+                                            "name": tc.name,
+                                            "input": json.dumps(tc.input)
+                                        },
+                                    }
+                                
+                                text_buffer = ""
+                                continue
                         
-                        if should_send:
-                            chunk: GenericStreamingChunk = {
-                                "text": summarized_text,
+                        # Otherwise, stream text normally
+                        if not ('{' in text_buffer and '"type"' not in text_buffer):
+                            yield {
+                                "text": text_buffer,
                                 "is_finished": False,
                                 "finish_reason": None,
                                 "usage": None,
                                 "index": 0,
                                 "tool_use": None,
                             }
-                            yield chunk
+                            text_buffer = ""
                 
-                # Flush remaining buffer
-                if current_thinking_buffer and budget_tokens and filter_thinking:
-                    if use_llm_detection and detection_api_key:
-                        detection = await _llm_detect_content_type(
-                            current_thinking_buffer,
-                            detection_model,
-                            detection_api_key
-                        )
-                        if detection["should_include"] and detection["summary"]:
-                            yield {
-                                "text": detection["summary"] + "\n\n",
-                                "is_finished": False,
-                                "finish_reason": None,
-                                "usage": None,
-                                "index": 0,
-                                "tool_use": None,
-                            }
-                    else:
-                        summary = _summarize_thinking_chunk(current_thinking_buffer, last_phase or "summary")
-                        if summary and summary not in thinking_summaries:
-                            yield {
-                                "text": summary + "\n\n",
-                                "is_finished": False,
-                                "finish_reason": None,
-                                "usage": None,
-                                "index": 0,
-                                "tool_use": None,
-                            }
-
+                # Flush any remaining buffer
+                if text_buffer:
+                    remaining, tool_calls = _parse_tool_calls_from_text(text_buffer)
+                    if remaining:
+                        yield {
+                            "text": remaining,
+                            "is_finished": False,
+                            "finish_reason": None,
+                            "usage": None,
+                            "index": 0,
+                            "tool_use": None,
+                        }
+                    
+                    for tc in tool_calls:
+                        yield {
+                            "text": "",
+                            "is_finished": False,
+                            "finish_reason": None,
+                            "usage": None,
+                            "index": 0,
+                            "tool_use": {
+                                "id": tc.id,
+                                "type": "tool_use",
+                                "name": tc.name,
+                                "input": json.dumps(tc.input)
+                            },
+                        }
+                
+                # Cache conversation
+                if self.conversation_cache:
+                    await self.conversation_cache.append_message(conv_id, {
+                        "role": "assistant",
+                        "content": full_text
+                    })
+                
                 # Calculate tokens and send final chunk
-                prompt_text = "\n".join([_extract_text(m.get("content", "")) for m in messages])
+                prompt_text = "\n".join([_extract_text(m.get("content", "")) for m in working_messages])
                 prompt_tokens = _calculate_token_count(prompt_text, bot_name)
                 completion_tokens = _calculate_token_count(full_text, bot_name)
-
-                final_chunk: GenericStreamingChunk = {
+                
+                yield {
                     "text": "",
                     "is_finished": True,
                     "finish_reason": "stop",
@@ -753,21 +913,14 @@ class PoeLLM(CustomLLM):
                     "index": 0,
                     "tool_use": None,
                 }
-                yield final_chunk
-
+            
             except Exception as e:
-                raise CustomLLMError(
-                    status_code=500,
-                    message=f"Poe streaming error: {str(e)}"
-                )
-
+                raise CustomLLMError(500, f"Poe streaming error: {str(e)}")
+        
         except CustomLLMError:
             raise
         except Exception as e:
-            raise CustomLLMError(
-                status_code=500,
-                message=f"Unexpected error in Poe streaming: {str(e)}"
-            )
+            raise CustomLLMError(500, f"Unexpected streaming error: {str(e)}")
 
 
 # Create singleton instance
@@ -775,10 +928,7 @@ poe_handler = PoeLLM()
 
 
 def register_poe_provider():
-    """
-    Register the Poe provider with LiteLLM.
-    Called automatically when module is imported.
-    """
+    """Register the Poe provider with LiteLLM."""
     if not hasattr(litellm, 'custom_provider_map') or litellm.custom_provider_map is None:
         litellm.custom_provider_map = []
     
@@ -792,7 +942,7 @@ def register_poe_provider():
             "provider": "poe",
             "custom_handler": poe_handler,
         })
-        print(f"✅ Poe custom provider registered successfully!")
+        print("✅ Poe custom provider registered (with tool calling support)!")
 
 
 # Auto-register
@@ -802,4 +952,3 @@ except Exception as e:
     print(f"⚠️ Failed to register Poe provider: {e}")
     import traceback
     traceback.print_exc()
-
