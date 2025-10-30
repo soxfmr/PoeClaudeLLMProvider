@@ -33,7 +33,7 @@ services:
   litellm:
     build:
       context: .
-      dockerfile: ../Dockerfile.litellm
+      dockerfile: ./Dockerfile.litellm
     container_name: litellm
     depends_on:
       db:

@@ -9,14 +9,14 @@ model_list:
       cache_control_injection_points:
         - location: message
           index: -1
-      filter_thinking: true
-      use_llm_detection: true              # Enable AI classification
-      detection_model: gpt-4o-mini         # Classification model
-      detection_api_key: os.environ/OPENAI_API_KEY
     model_info:
-      input_cost_per_token: 0.00000085
-      output_cost_per_token: 0.00000425
+      input_cost_per_token: 0.00000255
+      output_cost_per_token: 0.00001275
       supports_reasoning: true
+
+general_settings:
+  redis_url: os.environ/POE_REDIS_URL
+  store_model_in_db: true
 
 litellm_settings:
   custom_provider_map:
