@@ -886,7 +886,7 @@ def _inject_tool_prompt_into_messages(
         msg["content"] = blocks
         return blocks
 
-    cache_control = {"type": "ephemeral", "max_age": 3600}
+    cache_control = {"type": "ephemeral", "ttl": 3600}
 
     if modified_messages and modified_messages[0].get("role") == "system":
         system_message = modified_messages[0]
@@ -895,7 +895,7 @@ def _inject_tool_prompt_into_messages(
         existing_cache_control = system_message.get("cache_control")
         if isinstance(existing_cache_control, dict):
             existing_cache_control.setdefault("type", "ephemeral")
-            existing_cache_control["max_age"] = 3600
+            existing_cache_control["ttl"] = 3600
         else:
             system_message["cache_control"] = cache_control
         return modified_messages
