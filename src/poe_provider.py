@@ -51,16 +51,36 @@ model_list:
 """
 
 import asyncio
+import copy
+import hashlib
 import time
 import json
 import os
 import re
-import hashlib
 from typing import Any, Dict, List, Optional, AsyncIterator, Iterator, Tuple
 from dataclasses import dataclass
 
 import litellm
-from litellm import CustomLLM, token_counter
+
+# Handle API shifts across litellm versions
+try:
+    from litellm import CustomLLM  # type: ignore[attr-defined]
+except (ImportError, AttributeError):
+    CustomLLM = None  # type: ignore[assignment]
+
+if CustomLLM is None:
+    try:  # Older versions expose CustomLLM under internal modules
+        from litellm.llms.custom_llm import CustomLLM  # type: ignore
+    except Exception:
+        class CustomLLM:  # type: ignore[no-redef]
+            """Fallback stub used only when litellm lacks CustomLLM (e.g., in tests)."""
+            pass
+
+try:
+    from litellm import token_counter  # type: ignore[attr-defined]
+except (ImportError, AttributeError):
+    def token_counter(*, model: str, text: str) -> int:
+        return max(1, len(text) // 4)
 from litellm.types.utils import ModelResponse, Choices, Message, Usage, GenericStreamingChunk
 import fastapi_poe as fp  # pip install fastapi-poe
 
@@ -162,85 +182,22 @@ class ConversationCache:
         await self.set_messages(conversation_id, messages)
 
 
-def _generate_conversation_id(
-    messages: List[Dict[str, Any]],
-    litellm_params: Optional[Dict[str, Any]] = None,
-    optional_params: Optional[Dict[str, Any]] = None,
-) -> str:
-    """Generate a stable conversation identifier.
-
-    Priority order:
-    1. LiteLLM session identifiers passed via litellm_params/metadata
-    2. Conversation/session identifiers in optional_params
-    3. Message-level metadata (e.g., explicit conversation ids)
-    4. Fallback to hashing the first user message (legacy behaviour)
+def _generate_conversation_id(messages: List[Dict[str, Any]]) -> Tuple[str, bool]:
     """
+    Resolve the conversation identifier.
 
-    def _normalize(value: Any) -> Optional[str]:
-        if value is None:
-            return None
-        value_str = str(value).strip()
-        return value_str or None
-
-    if litellm_params:
-        session_id = _normalize(litellm_params.get("litellm_session_id"))
-        if session_id:
-            return session_id
-
-        metadata = litellm_params.get("metadata") or {}
-        if isinstance(metadata, dict):
-            for key in ("litellm_session_id", "session_id", "chat_id"):
-                candidate = _normalize(metadata.get(key))
-                if candidate:
-                    return candidate
-
-        proxy_request = litellm_params.get("proxy_server_request") or {}
-        if isinstance(proxy_request, dict):
-            for key in ("litellm_session_id", "session_id", "chat_id"):
-                candidate = _normalize(proxy_request.get(key))
-                if candidate:
-                    return candidate
-
-        preset_key = _normalize(litellm_params.get("preset_cache_key"))
-        if preset_key:
-            return preset_key
-
-    if optional_params:
-        for key in ("conversation_id", "session_id", "chat_id", "litellm_session_id"):
-            candidate = _normalize(optional_params.get(key))
-            if candidate:
-                return candidate
-
-        meta = optional_params.get("metadata") or {}
-        if isinstance(meta, dict):
-            for key in ("conversation_id", "session_id", "chat_id", "litellm_session_id"):
-                candidate = _normalize(meta.get(key))
-                if candidate:
-                    return candidate
-
-    for msg in messages:
-        if isinstance(msg, dict):
-            meta = msg.get("metadata")
-            if isinstance(meta, dict):
-                for key in ("conversation_id", "session_id", "chat_id", "litellm_session_id"):
-                    candidate = _normalize(meta.get(key))
-                    if candidate:
-                        return candidate
-
-            explicit_id = _normalize(msg.get("id"))
-            if explicit_id:
-                return explicit_id
-
-    if not messages:
-        return hashlib.md5(str(time.time()).encode()).hexdigest()
-
+    Generates a deterministic identifier from the first user message once
+    system reminders have been normalized out of the way.
+    """
     for msg in messages:
         if msg.get("role") == "user":
-            serialized = json.dumps(msg, default=str, sort_keys=True)
-            return hashlib.md5(serialized.encode()).hexdigest()
+            serialized = json.dumps(msg, sort_keys=True, default=str)
+            digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+            return digest[:16], True
 
-    serialized_first = json.dumps(messages[0], default=str, sort_keys=True)
-    return hashlib.md5(serialized_first.encode()).hexdigest()
+    serialized_all = json.dumps(messages, sort_keys=True, default=str)
+    digest = hashlib.sha256(serialized_all.encode("utf-8")).hexdigest()
+    return digest[:16], True
 
 
 def _extract_text(content: Any) -> str:
@@ -328,11 +285,13 @@ def _create_tool_injection_prompt(tools: List[ToolSchema]) -> str:
         for t in tools
     ]
     
+    tools_compact = json.dumps(tools_json, separators=(",", ":"), ensure_ascii=True)
+
     prompt = f"""# Available Tools
 
 You have access to the following tools that can perform actions:
 
-{json.dumps(tools_json, indent=2)}
+{tools_compact}
 
 # Response Format
 
@@ -381,64 +340,331 @@ Example 4 - Multiple tools:
 def _parse_tool_calls_from_text(text: str) -> Tuple[str, List[ToolCall]]:
     """
     Parse tool calls from mixed text/JSON response.
-    
+
     Returns:
-        (remaining_text, tool_calls) where remaining_text has tool JSON removed
+        (remaining_text, tool_calls) where remaining_text has tool JSON removed.
     """
-    tool_calls = []
-    remaining_lines = []
-    
-    lines = text.split('\n')
-    i = 0
-    
-    while i < len(lines):
-        line = lines[i].strip()
-        
-        # Try to parse as JSON
-        if line.startswith('{') and '"type"' in line and '"tool_use"' in line:
-            try:
-                # Try single-line JSON
-                tool_data = json.loads(line)
-                if tool_data.get("type") == "tool_use":
-                    tool_calls.append(ToolCall(
-                        id=tool_data.get("id", f"call_{int(time.time())}"),
-                        name=tool_data.get("name", ""),
-                        input=tool_data.get("input", {})
-                    ))
-                    i += 1
-                    continue
-            except json.JSONDecodeError:
-                # Maybe multi-line JSON, try to accumulate
-                json_lines = [line]
-                i += 1
-                brace_count = line.count('{') - line.count('}')
-                
-                while i < len(lines) and brace_count > 0:
-                    json_lines.append(lines[i])
-                    brace_count += lines[i].count('{') - lines[i].count('}')
-                    i += 1
-                
-                try:
-                    tool_data = json.loads('\n'.join(json_lines))
-                    if tool_data.get("type") == "tool_use":
-                        tool_calls.append(ToolCall(
-                            id=tool_data.get("id", f"call_{int(time.time())}"),
-                            name=tool_data.get("name", ""),
-                            input=tool_data.get("input", {})
-                        ))
-                        continue
-                except json.JSONDecodeError:
-                    # Not valid JSON, treat as text
-                    remaining_lines.extend(json_lines)
-                    continue
-        
-        # Not a tool call, keep as text
-        if line:  # Skip empty lines between tool calls
-            remaining_lines.append(lines[i])
-        i += 1
-    
-    remaining_text = '\n'.join(remaining_lines).strip()
+    tool_calls: List[ToolCall] = []
+    remaining_parts: List[str] = []
+    cursor = 0
+    text_length = len(text)
+
+    while cursor < text_length:
+        start = text.find('{"type"', cursor)
+        if start == -1:
+            break
+
+        brace_depth = 0
+        in_string = False
+        escape = False
+        end = start
+
+        while end < text_length:
+            char = text[end]
+
+            if in_string:
+                if escape:
+                    escape = False
+                elif char == '\\':
+                    escape = True
+                elif char == '"':
+                    in_string = False
+            else:
+                if char == '"':
+                    in_string = True
+                elif char == '{':
+                    brace_depth += 1
+                elif char == '}':
+                    brace_depth -= 1
+                    if brace_depth == 0:
+                        end += 1
+                        break
+            end += 1
+
+        if brace_depth != 0:
+            # Unbalanced JSON, append rest and stop parsing
+            remaining_parts.append(text[cursor:])
+            cursor = text_length
+            break
+
+        candidate = text[start:end]
+        try:
+            tool_data = json.loads(candidate)
+        except json.JSONDecodeError:
+            # Not valid JSON, keep searching from the next character
+            remaining_parts.append(text[cursor:start + 1])
+            cursor = start + 1
+            continue
+
+        if tool_data.get("type") != "tool_use":
+            remaining_parts.append(text[cursor:end])
+            cursor = end
+            continue
+
+        tool_calls.append(
+            ToolCall(
+                id=tool_data.get("id", f"call_{int(time.time())}"),
+                name=tool_data.get("name", ""),
+                input=tool_data.get("input", {}) if isinstance(tool_data.get("input"), dict) else {},
+            )
+        )
+
+        # Append preceding text, trimming trailing newlines so we don't leave empty gaps
+        preceding = text[cursor:start]
+        if preceding.endswith("\n"):
+            preceding = preceding.rstrip("\n")
+        remaining_parts.append(preceding)
+        cursor = end
+
+    if cursor < text_length:
+        remaining_parts.append(text[cursor:])
+
+    remaining_text = "".join(remaining_parts)
+    remaining_text = re.sub(r"\n{3,}", "\n\n", remaining_text).strip()
     return remaining_text, tool_calls
+
+
+def _find_json_end(payload: str, start_index: int) -> Optional[int]:
+    """Return index after the matching closing brace for a JSON object starting at start_index."""
+    depth = 0
+    in_string = False
+    escape = False
+
+    for idx in range(start_index, len(payload)):
+        char = payload[idx]
+
+        if in_string:
+            if escape:
+                escape = False
+            elif char == '\\':
+                escape = True
+            elif char == '"':
+                in_string = False
+            continue
+
+        if char == '"':
+            in_string = True
+        elif char == '{':
+            depth += 1
+        elif char == '}':
+            depth -= 1
+            if depth == 0:
+                return idx + 1
+
+    return None
+
+
+def _consume_stream_buffer(buffer: str) -> Tuple[List[str], List[ToolCall], str]:
+    """
+    Consume as much of the buffer as possible, emitting plain-text segments and complete tool calls.
+
+    Returns:
+        (plain_chunks, tool_calls, remaining_buffer)
+    """
+    plain_chunks: List[str] = []
+    tool_calls: List[ToolCall] = []
+    working = buffer
+
+    while working:
+        brace_index = working.find('{')
+        if brace_index == -1:
+            if working:
+                plain_chunks.append(working)
+            working = ""
+            break
+
+        if brace_index > 0:
+            prefix = working[:brace_index]
+            if prefix:
+                plain_chunks.append(prefix)
+            working = working[brace_index:]
+
+        json_end = _find_json_end(working, 0)
+        if json_end is None:
+            return plain_chunks, tool_calls, working
+
+        candidate = working[:json_end]
+        try:
+            tool_data = json.loads(candidate)
+        except json.JSONDecodeError:
+            plain_chunks.append(candidate)
+            working = working[json_end:]
+            continue
+
+        if tool_data.get("type") == "tool_use":
+            tool_calls.append(
+                ToolCall(
+                    id=tool_data.get("id", f"call_{int(time.time())}"),
+                    name=tool_data.get("name", ""),
+                    input=tool_data.get("input", {}) if isinstance(tool_data.get("input"), dict) else {},
+                )
+            )
+        else:
+            plain_chunks.append(candidate)
+
+        working = working[json_end:]
+
+    return plain_chunks, tool_calls, working
+
+
+def _safe_serialize_for_debug(data: Any) -> str:
+    """Serialize data for debug logging without risking runtime errors."""
+    try:
+        return json.dumps(data, indent=2, ensure_ascii=True, default=str)
+    except TypeError:
+        return str(data)
+
+
+def _debug_log_conversation_state(
+    context: str,
+    conversation_id: str,
+    original_messages: List[Dict[str, Any]],
+    working_messages: List[Dict[str, Any]],
+) -> None:
+    """Print conversation state for debugging."""
+    print(f"[poe_provider][{context}] conversation_id={conversation_id}")
+    print(f"[poe_provider][{context}] original_messages={_safe_serialize_for_debug(original_messages)}")
+    print(f"[poe_provider][{context}] working_messages={_safe_serialize_for_debug(working_messages)}")
+
+
+def _merge_conversations(
+    cached: Optional[List[Dict[str, Any]]],
+    incoming: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Merge cached conversation history with the latest client-provided messages.
+
+    Uses the longest common prefix to append only the new segments from the incoming list.
+    """
+    if not cached:
+        return copy.deepcopy(incoming)
+
+    def _canonicalize(msg: Dict[str, Any]) -> str:
+        simplified = copy.deepcopy(msg)
+        simplified.pop("metadata", None)
+        simplified.pop("cache_control", None)
+
+        content = simplified.get("content")
+        if isinstance(content, list):
+            filtered_blocks = []
+            for block in content:
+                if isinstance(block, dict):
+                    block = {k: v for k, v in block.items() if k not in ("cache_control",)}
+                    text_value = block.get("text")
+                    if isinstance(text_value, str) and text_value.startswith("# Available Tools"):
+                        continue
+                filtered_blocks.append(block)
+            simplified["content"] = filtered_blocks
+        elif isinstance(content, str):
+            if content.startswith("# Available Tools"):
+                simplified["content"] = ""
+
+        return json.dumps(simplified, sort_keys=True, default=str)
+
+    cached_copy = copy.deepcopy(cached)
+    incoming_copy = copy.deepcopy(incoming)
+
+    cached_serialized = [_canonicalize(msg) for msg in cached_copy]
+    incoming_serialized = [_canonicalize(msg) for msg in incoming_copy]
+
+    index = 0
+    max_common = min(len(cached_serialized), len(incoming_serialized))
+    while index < max_common and cached_serialized[index] == incoming_serialized[index]:
+        index += 1
+
+    if index >= len(incoming_copy):
+        return cached_copy
+
+    merged = cached_copy
+    merged.extend(incoming_copy[index:])
+    return merged
+
+
+def _normalize_system_reminders(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Move hidden system reminders from user messages into the system message to
+    preserve instruction hierarchy.
+    """
+    normalized = copy.deepcopy(messages)
+
+    system_index: Optional[int] = None
+    for idx, msg in enumerate(normalized):
+        if msg.get("role") == "system":
+            system_index = idx
+            break
+
+    inserted_system = False
+    if system_index is None:
+        normalized.insert(0, {"role": "system", "content": []})
+        system_index = 0
+        inserted_system = True
+
+    system_message = normalized[system_index]
+    sys_content = system_message.get("content")
+    if isinstance(sys_content, list):
+        sys_blocks = sys_content
+    elif isinstance(sys_content, str):
+        sys_blocks = [{"type": "text", "text": sys_content}]
+    elif sys_content is None:
+        sys_blocks = []
+    else:
+        sys_blocks = [{"type": "text", "text": str(sys_content)}]
+    system_message["content"] = sys_blocks
+
+    reminder_prefix = "<system-reminder>"
+    moved_any = False
+
+    for msg in normalized:
+        if msg is system_message:
+            continue
+        if msg.get("role") != "user":
+            continue
+
+        content = msg.get("content")
+        if isinstance(content, list):
+            kept_blocks = []
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    text_value = block.get("text", "")
+                    if isinstance(text_value, str) and text_value.startswith(reminder_prefix):
+                        sys_blocks.append(block)
+                        moved_any = True
+                        continue
+                kept_blocks.append(block)
+            msg["content"] = kept_blocks
+        elif isinstance(content, str):
+            if content.startswith(reminder_prefix):
+                sys_blocks.append({"type": "text", "text": content})
+                msg["content"] = ""
+                moved_any = True
+
+    if moved_any:
+        if not sys_blocks:
+            system_message["content"] = ""
+    elif inserted_system:
+        normalized.pop(system_index)
+
+    return normalized
+
+
+def _tool_call_to_openai_message(tool_call: ToolCall) -> Dict[str, Any]:
+    """Convert internal ToolCall to OpenAI ChatCompletion tool_call object."""
+    tool_name = tool_call.name or "unnamed_tool"
+    return {
+        "id": tool_call.id,
+        "type": "function",
+        "function": {
+            "name": tool_name,
+            "arguments": json.dumps(tool_call.input or {}),
+        },
+    }
+
+
+def _tool_call_to_openai_chunk(tool_call: ToolCall, index: int = 0) -> Dict[str, Any]:
+    """Convert internal ToolCall to OpenAI-compatible streaming tool chunk."""
+    chunk = _tool_call_to_openai_message(tool_call)
+    chunk["index"] = index
+    return chunk
 
 
 def _create_anthropic_content_blocks(text: str, tool_calls: List[ToolCall]) -> List[Dict[str, Any]]:
@@ -501,6 +727,72 @@ def _extract_tool_results_from_messages(messages: List[Dict[str, Any]]) -> List[
     return poe_messages
 
 
+def _convert_tool_use_blocks_from_content(content: Any) -> List[str]:
+    """Collect tool_use blocks embedded within message content."""
+    serialized_blocks: List[str] = []
+    if not isinstance(content, list):
+        return serialized_blocks
+
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "tool_use":
+            try:
+                serialized_blocks.append(json.dumps(block, ensure_ascii=True, default=str))
+            except (TypeError, ValueError):
+                serialized_blocks.append(str(block))
+    return serialized_blocks
+
+
+def _convert_tool_calls_to_text(tool_calls: Any) -> List[str]:
+    """Convert OpenAI-style tool_calls into textual JSON blocks Poe can ingest."""
+    rendered_calls: List[str] = []
+    if not isinstance(tool_calls, list):
+        return rendered_calls
+
+    for call in tool_calls:
+        if not isinstance(call, dict):
+            continue
+
+        call_type = call.get("type")
+        if call_type == "function":
+            function_payload = call.get("function") or {}
+            if not isinstance(function_payload, dict):
+                function_payload = {}
+
+            name = function_payload.get("name") or ""
+            arguments = function_payload.get("arguments")
+            parsed_args: Any = {}
+            if isinstance(arguments, str):
+                try:
+                    parsed_args = json.loads(arguments)
+                except json.JSONDecodeError:
+                    parsed_args = arguments
+            elif arguments is not None:
+                parsed_args = arguments
+
+            tool_use_payload: Dict[str, Any] = {
+                "type": "tool_use",
+                "id": call.get("id") or f"call_{int(time.time() * 1000)}",
+                "name": name,
+                "input": parsed_args if parsed_args is not None else {},
+            }
+            try:
+                rendered_calls.append(json.dumps(tool_use_payload, ensure_ascii=True, default=str))
+            except (TypeError, ValueError):
+                rendered_calls.append(str(tool_use_payload))
+        elif call_type == "tool_use":
+            try:
+                rendered_calls.append(json.dumps(call, ensure_ascii=True, default=str))
+            except (TypeError, ValueError):
+                rendered_calls.append(str(call))
+        else:
+            try:
+                rendered_calls.append(json.dumps(call, ensure_ascii=True, default=str))
+            except (TypeError, ValueError):
+                rendered_calls.append(str(call))
+
+    return rendered_calls
+
+
 def _to_poe_messages(messages: List[Dict[str, Any]]) -> List[fp.ProtocolMessage]:
     """
     Convert OpenAI/Anthropic-style chat messages to Poe ProtocolMessage objects.
@@ -509,17 +801,37 @@ def _to_poe_messages(messages: List[Dict[str, Any]]) -> List[fp.ProtocolMessage]
     poe_msgs: List[fp.ProtocolMessage] = []
     
     for m in messages:
-        role = m.get("role", "user")
-        
-        # Map assistant -> bot for Poe compatibility
-        if role == "assistant":
-            role = "bot"
-        
-        content = _extract_text(m.get("content", ""))
+        raw_role = m.get("role", "user")
+        poe_role = "user"
+        if raw_role == "assistant":
+            poe_role = "bot"
+        elif raw_role == "system":
+            poe_role = "system"
+        elif raw_role == "tool":
+            poe_role = "user"
+
+        if raw_role == "tool":
+            base_text = _extract_text(m.get("content", ""))
+            tool_call_id = m.get("tool_call_id")
+            if tool_call_id:
+                combined = f"[Tool Result for {tool_call_id}]\n{base_text}"
+            else:
+                combined = base_text
+            content_parts = [combined]
+        else:
+            content_parts = []
+            base_text = _extract_text(m.get("content", ""))
+            if base_text:
+                content_parts.append(base_text)
+            content_parts.extend(_convert_tool_use_blocks_from_content(m.get("content", "")))
+            if raw_role == "assistant":
+                content_parts.extend(_convert_tool_calls_to_text(m.get("tool_calls")))
+
+        combined_content = "\n\n".join(part for part in content_parts if part)
         poe_msgs.append(
             fp.ProtocolMessage(
-                role=role,
-                content=content,
+                role=poe_role,
+                content=combined_content,
                 parameters={},
             )
         )
@@ -550,30 +862,49 @@ def _apply_thinking_budget_if_any(
 
 def _inject_tool_prompt_into_messages(
     messages: List[Dict[str, Any]],
-    tool_prompt: str
+    tool_prompt: str,
 ) -> List[Dict[str, Any]]:
     """
     Inject tool schemas into the conversation.
     Adds a system message or prepends to first user message.
     """
     if not tool_prompt:
-        return messages
-    
-    modified_messages = messages.copy()
-    
-    # Check if there's already a system message
+        return copy.deepcopy(messages)
+
+    modified_messages = copy.deepcopy(messages)
+
+    def _ensure_text_blocks(msg: Dict[str, Any]) -> List[Dict[str, Any]]:
+        content = msg.get("content")
+        if isinstance(content, list):
+            return content
+        if isinstance(content, str):
+            blocks = [{"type": "text", "text": content}]
+        elif content is None:
+            blocks = []
+        else:
+            blocks = [{"type": "text", "text": str(content)}]
+        msg["content"] = blocks
+        return blocks
+
+    cache_control = {"type": "ephemeral", "max_age": 3600}
+
     if modified_messages and modified_messages[0].get("role") == "system":
-        # Append to existing system message
-        modified_messages[0]["content"] = (
-            str(modified_messages[0].get("content", "")) + "\n\n" + tool_prompt
-        )
-    else:
-        # Prepend new system message
-        modified_messages.insert(0, {
-            "role": "system",
-            "content": tool_prompt
-        })
-    
+        system_message = modified_messages[0]
+        blocks = _ensure_text_blocks(system_message)
+        blocks.append({"type": "text", "text": tool_prompt})
+        existing_cache_control = system_message.get("cache_control")
+        if isinstance(existing_cache_control, dict):
+            existing_cache_control.setdefault("type", "ephemeral")
+            existing_cache_control["max_age"] = 3600
+        else:
+            system_message["cache_control"] = cache_control
+        return modified_messages
+
+    modified_messages.insert(0, {
+        "role": "system",
+        "content": [{"type": "text", "text": tool_prompt}],
+        "cache_control": cache_control,
+    })
     return modified_messages
 
 
@@ -597,31 +928,42 @@ def _calculate_token_count(text: str, bot_name: str) -> int:
 
 def _build_model_response(
     model: str,
-    content: Any,
+    text: str,
+    tool_calls: List[ToolCall],
     prompt_tokens: int,
     completion_tokens: int,
     finish_reason: str = "stop",
+    provider_specific_fields: Optional[Dict[str, Any]] = None,
+    metadata: Optional[Dict[str, Any]] = None,
 ) -> ModelResponse:
-    """
-    Manually construct a ModelResponse object.
-    Content can be string or list of content blocks (for tool calls).
-    """
-    # Handle content blocks (for tool calls)
-    if isinstance(content, list):
-        message_content = content
+    """Construct an OpenAI-compatible ModelResponse with optional tool calls."""
+    openai_tool_calls = [_tool_call_to_openai_message(tc) for tc in tool_calls]
+
+    message_kwargs: Dict[str, Any] = {
+        "role": "assistant",
+        "provider_specific_fields": provider_specific_fields or None,
+    }
+    if metadata:
+        message_kwargs["metadata"] = metadata
+    if text:
+        message_kwargs["content"] = text
     else:
-        message_content = str(content)
-    
+        message_kwargs["content"] = ""
+
+    if openai_tool_calls:
+        message_kwargs["tool_calls"] = openai_tool_calls
+
+    resolved_finish = finish_reason
+    if openai_tool_calls and finish_reason in ("stop", "tool_use", "", None):
+        resolved_finish = "tool_calls"
+
     return ModelResponse(
         id=f"poe-{int(time.time())}",
         choices=[
             Choices(
-                finish_reason=finish_reason,
+                finish_reason=resolved_finish,
                 index=0,
-                message=Message(
-                    content=message_content,
-                    role="assistant",
-                ),
+                message=Message(**message_kwargs),
             )
         ],
         created=int(time.time()),
@@ -719,30 +1061,28 @@ class PoeLLM(CustomLLM):
             tools_raw = optional.get("tools", [])
             tools = _parse_tools_from_optional_params(tools_raw) if tools_raw else []
             
-            # 3. Generate conversation ID
-            conv_id = _generate_conversation_id(
-                messages,
-                kwargs.get("litellm_params"),
-                optional,
-            )
+            sanitized_messages = _normalize_system_reminders(messages)
+
+            # 3. Generate or recover conversation ID
+            conv_id, _ = _generate_conversation_id(sanitized_messages)
             
-            # 4. Get cached messages or use current ones
-            cached_messages = None
+            # 4. Merge cached history with incoming payload
+            cached_messages: Optional[List[Dict[str, Any]]] = None
             if self.conversation_cache:
                 cached_messages = await self.conversation_cache.get_messages(conv_id)
-            
-            if cached_messages:
-                # Append only the latest user message to cached context
-                if messages and messages[-1].get("role") == "user":
-                    cached_messages.append(messages[-1])
-                working_messages = cached_messages
-            else:
-                working_messages = messages
-            
-            # 5. Inject tool schemas into messages
-            if tools:
-                tool_prompt = _create_tool_injection_prompt(tools)
-                working_messages = _inject_tool_prompt_into_messages(working_messages, tool_prompt)
+            merged_messages = _merge_conversations(cached_messages, sanitized_messages)
+            merged_messages = _normalize_system_reminders(merged_messages)
+
+            # 5. Inject tool schemas if any
+            tool_prompt = _create_tool_injection_prompt(tools) if tools else ""
+            working_messages = _inject_tool_prompt_into_messages(merged_messages, tool_prompt)
+
+            _debug_log_conversation_state(
+                "completion",
+                conv_id,
+                messages,
+                working_messages,
+            )
             
             # 6. Handle thinking budget
             req_thinking = optional.get("thinking")
@@ -788,20 +1128,29 @@ class PoeLLM(CustomLLM):
             # 9. Parse tool calls from response
             remaining_text, tool_calls = _parse_tool_calls_from_text(final_text)
             
-            # 10. Create content blocks (Anthropic format)
+            # 10. Create Anthropic-style content for downstream consumers (optional)
+            provider_fields: Optional[Dict[str, Any]] = None
             if tool_calls:
-                content_blocks = _create_anthropic_content_blocks(remaining_text, tool_calls)
-            else:
-                content_blocks = remaining_text
-            
+                provider_fields = {
+                    "anthropic_content": _create_anthropic_content_blocks(
+                        remaining_text, tool_calls
+                    )
+                }
+
             # 11. Cache the conversation (with original Poe response)
             if self.conversation_cache:
-                # Add assistant response to cache
-                await self.conversation_cache.append_message(conv_id, {
+                conversation_snapshot = copy.deepcopy(working_messages)
+                assistant_entry: Dict[str, Any] = {
                     "role": "assistant",
-                    "content": final_text  # Store original response
-                })
-            
+                    "content": final_text,
+                }
+                if tool_calls:
+                    assistant_entry["tool_calls"] = [
+                        _tool_call_to_openai_message(tc) for tc in tool_calls
+                    ]
+                conversation_snapshot.append(assistant_entry)
+                await self.conversation_cache.set_messages(conv_id, conversation_snapshot)
+
             # 12. Calculate tokens
             prompt_text = "\n".join([_extract_text(m.get("content", "")) for m in working_messages])
             prompt_tokens = _calculate_token_count(prompt_text, bot_name)
@@ -810,10 +1159,13 @@ class PoeLLM(CustomLLM):
             # 13. Build and return response
             return _build_model_response(
                 model=model,
-                content=content_blocks,
+                text=remaining_text,
+                tool_calls=tool_calls,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 finish_reason="tool_use" if tool_calls else "stop",
+                provider_specific_fields=provider_fields,
+                metadata=None,
             )
         
         except CustomLLMError:
@@ -859,25 +1211,24 @@ class PoeLLM(CustomLLM):
             tools_raw = optional.get("tools", [])
             tools = _parse_tools_from_optional_params(tools_raw) if tools_raw else []
             
-            conv_id = _generate_conversation_id(
-                messages,
-                kwargs.get("litellm_params"),
-                optional,
-            )
-            cached_messages = None
+            sanitized_messages = _normalize_system_reminders(messages)
+
+            conv_id, _ = _generate_conversation_id(sanitized_messages)
+            cached_messages: Optional[List[Dict[str, Any]]] = None
             if self.conversation_cache:
                 cached_messages = await self.conversation_cache.get_messages(conv_id)
-            
-            if cached_messages:
-                if messages and messages[-1].get("role") == "user":
-                    cached_messages.append(messages[-1])
-                working_messages = cached_messages
-            else:
-                working_messages = messages
-            
-            if tools:
-                tool_prompt = _create_tool_injection_prompt(tools)
-                working_messages = _inject_tool_prompt_into_messages(working_messages, tool_prompt)
+            merged_messages = _merge_conversations(cached_messages, sanitized_messages)
+            merged_messages = _normalize_system_reminders(merged_messages)
+
+            tool_prompt = _create_tool_injection_prompt(tools) if tools else ""
+            working_messages = _inject_tool_prompt_into_messages(merged_messages, tool_prompt)
+
+            _debug_log_conversation_state(
+                "streaming",
+                conv_id,
+                messages,
+                working_messages,
+            )
             
             # Handle thinking
             req_thinking = optional.get("thinking")
@@ -910,6 +1261,7 @@ class PoeLLM(CustomLLM):
             
             full_text = ""
             text_buffer = ""
+            emitted_tool_use = False
             
             try:
                 async for part in fp.get_bot_response(**poe_kwargs):
@@ -917,94 +1269,95 @@ class PoeLLM(CustomLLM):
                         chunk_text = part.text
                         full_text += chunk_text
                         text_buffer += chunk_text
-                        
-                        # Check if we might be entering a tool call (starting with {)
-                        if '{' in text_buffer and '"type"' not in text_buffer:
-                            # Buffer until we have complete JSON or confirm it's just text
-                            continue
-                        
-                        # If buffer contains complete tool call, parse it
-                        if '"type"' in text_buffer and '"tool_use"' in text_buffer:
-                            # Try to parse tool calls
-                            remaining, tool_calls = _parse_tool_calls_from_text(text_buffer)
-                            
-                            if tool_calls:
-                                # Emit remaining text first
-                                if remaining:
-                                    yield {
-                                        "text": remaining,
-                                        "is_finished": False,
-                                        "finish_reason": None,
-                                        "usage": None,
-                                        "index": 0,
-                                        "tool_use": None,
-                                    }
-                                
-                                # Emit tool calls
-                                for tc in tool_calls:
-                                    yield {
-                                        "text": "",
-                                        "is_finished": False,
-                                        "finish_reason": None,
-                                        "usage": None,
-                                        "index": 0,
-                                        "tool_use": {
-                                            "id": tc.id,
-                                            "type": "tool_use",
-                                            "name": tc.name,
-                                            "input": json.dumps(tc.input)
-                                        },
-                                    }
-                                
-                                text_buffer = ""
-                                continue
-                        
-                        # Otherwise, stream text normally
-                        if not ('{' in text_buffer and '"type"' not in text_buffer):
+
+                        plain_chunks, tool_calls, text_buffer_after = _consume_stream_buffer(text_buffer)
+
+                        print(f"[stream] chunk_text={chunk_text!r}")
+                        print(f"[stream] full_text={full_text!r}")
+                        print(f"[stream] text_buffer(before)={text_buffer!r}")
+                        print(f"[stream] plain_chunks(from_chunk)={plain_chunks!r}")
+                        print(f"[stream] tool_calls(from_chunk)={tool_calls!r}")
+                        print(f"[stream] text_buffer(after)={text_buffer_after!r}")
+                        text_buffer = text_buffer_after
+
+                        for plain in plain_chunks:
+                            if plain:
+                                yield {
+                                    "text": plain,
+                                    "is_finished": False,
+                                    "finish_reason": None,
+                                    "usage": None,
+                                    "index": 0,
+                                    "tool_use": None,
+                                }
+
+                        for idx, tc in enumerate(tool_calls):
+                            openai_chunk = _tool_call_to_openai_chunk(tc, index=idx)
                             yield {
-                                "text": text_buffer,
+                                "text": "",
+                                "is_finished": False,
+                                "finish_reason": None,
+                                "usage": None,
+                                "index": 0,
+                                "tool_use": openai_chunk,
+                            }
+                            emitted_tool_use = True
+                
+                # Flush any remaining buffer
+                if text_buffer:
+                    print(f"[flush] text_buffer(before)={text_buffer!r}")
+                    plain_chunks, tool_calls, remaining_buffer = _consume_stream_buffer(text_buffer)
+                    print(f"[flush] plain_chunks={plain_chunks!r}")
+                    print(f"[flush] tool_calls={tool_calls!r}")
+                    print(f"[flush] remaining_buffer(after)={remaining_buffer!r}")
+
+                    for plain in plain_chunks:
+                        if plain:
+                            yield {
+                                "text": plain,
                                 "is_finished": False,
                                 "finish_reason": None,
                                 "usage": None,
                                 "index": 0,
                                 "tool_use": None,
                             }
-                            text_buffer = ""
-                
-                # Flush any remaining buffer
-                if text_buffer:
-                    remaining, tool_calls = _parse_tool_calls_from_text(text_buffer)
-                    if remaining:
-                        yield {
-                            "text": remaining,
-                            "is_finished": False,
-                            "finish_reason": None,
-                            "usage": None,
-                            "index": 0,
-                            "tool_use": None,
-                        }
-                    
-                    for tc in tool_calls:
+
+                    for idx, tc in enumerate(tool_calls):
+                        openai_chunk = _tool_call_to_openai_chunk(tc, index=idx)
                         yield {
                             "text": "",
                             "is_finished": False,
                             "finish_reason": None,
                             "usage": None,
                             "index": 0,
-                            "tool_use": {
-                                "id": tc.id,
-                                "type": "tool_use",
-                                "name": tc.name,
-                                "input": json.dumps(tc.input)
-                            },
+                            "tool_use": openai_chunk,
                         }
+                        emitted_tool_use = True
+                    if remaining_buffer:
+                        yield {
+                            "text": remaining_buffer,
+                            "is_finished": False,
+                            "finish_reason": None,
+                            "usage": None,
+                            "index": 0,
+                            "tool_use": None,
+                        }
+                    text_buffer = ""
                 
                 # Cache conversation
                 if self.conversation_cache:
-                    await self.conversation_cache.append_message(conv_id, {
+                    conversation_snapshot = copy.deepcopy(working_messages)
+                    _, cached_tool_calls = _parse_tool_calls_from_text(full_text)
+                    assistant_entry: Dict[str, Any] = {
                         "role": "assistant",
-                        "content": full_text
-                    })
+                        "content": full_text,
+                    }
+                    if cached_tool_calls:
+                        assistant_entry["tool_calls"] = [
+                            _tool_call_to_openai_message(tc) for tc in cached_tool_calls
+                        ]
+                    conversation_snapshot.append(assistant_entry)
+                    await self.conversation_cache.set_messages(conv_id, conversation_snapshot)
                 
                 # Calculate tokens and send final chunk
                 prompt_text = "\n".join([_extract_text(m.get("content", "")) for m in working_messages])
@@ -1014,7 +1367,7 @@ class PoeLLM(CustomLLM):
                 yield {
                     "text": "",
                     "is_finished": True,
-                    "finish_reason": "stop",
+                    "finish_reason": "tool_use" if emitted_tool_use else "stop",
                     "usage": {
                         "prompt_tokens": prompt_tokens,
                         "completion_tokens": completion_tokens,
