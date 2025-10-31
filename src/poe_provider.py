@@ -534,13 +534,24 @@ def _merge_conversations(
     """
     Merge cached conversation history with the latest client-provided messages.
 
-    Uses the longest common prefix to append only the new segments from the incoming list.
+    Similar to OpenAI provider's approach:
+    1. Normalizes messages by removing ephemeral fields
+    2. Finds the longest common prefix
+    3. Appends only new messages from incoming
+
+    This handles cases where Claude Code CLI sends messages in separate requests
+    with varying system message content or tool injection prompts.
     """
     if not cached:
         return copy.deepcopy(incoming)
 
     def _canonicalize(msg: Dict[str, Any]) -> str:
+        """
+        Normalize a message for comparison, similar to OpenAI's transform_request.
+        Removes ephemeral fields like metadata, cache_control, and tool injection prompts.
+        """
         simplified = copy.deepcopy(msg)
+        # Remove fields that don't affect message identity
         simplified.pop("metadata", None)
         simplified.pop("cache_control", None)
 
@@ -549,14 +560,24 @@ def _merge_conversations(
             filtered_blocks = []
             for block in content:
                 if isinstance(block, dict):
+                    # Remove cache_control from content blocks
                     block = {k: v for k, v in block.items() if k not in ("cache_control",)}
+
+                    # Skip tool injection prompts (they're regenerated each request)
                     text_value = block.get("text")
-                    if isinstance(text_value, str) and text_value.startswith("# Available Tools"):
-                        continue
-                filtered_blocks.append(block)
+                    if isinstance(text_value, str):
+                        # Skip tool schema injection
+                        if text_value.startswith("# Available Tools"):
+                            continue
+                        # Skip system reminders (they're moved to system message)
+                        if text_value.startswith("<system-reminder>"):
+                            continue
+
+                    filtered_blocks.append(block)
             simplified["content"] = filtered_blocks
         elif isinstance(content, str):
-            if content.startswith("# Available Tools"):
+            # Skip tool injection and system reminders in string content
+            if content.startswith("# Available Tools") or content.startswith("<system-reminder>"):
                 simplified["content"] = ""
 
         return json.dumps(simplified, sort_keys=True, default=str)
@@ -564,18 +585,22 @@ def _merge_conversations(
     cached_copy = copy.deepcopy(cached)
     incoming_copy = copy.deepcopy(incoming)
 
+    # Canonicalize all messages for comparison
     cached_serialized = [_canonicalize(msg) for msg in cached_copy]
     incoming_serialized = [_canonicalize(msg) for msg in incoming_copy]
 
+    # Find longest common prefix (similar to OpenAI's message validation)
     index = 0
     max_common = min(len(cached_serialized), len(incoming_serialized))
     while index < max_common and cached_serialized[index] == incoming_serialized[index]:
         index += 1
 
+    # If incoming is a subset of cached, return cached as-is
     if index >= len(incoming_copy):
         return cached_copy
 
-    merged = cached_copy
+    # Merge: cached messages + new messages from incoming
+    merged = cached_copy[:index] if index > 0 else []
     merged.extend(incoming_copy[index:])
     return merged
 
@@ -584,9 +609,13 @@ def _normalize_system_reminders(messages: List[Dict[str, Any]]) -> List[Dict[str
     """
     Move hidden system reminders from user messages into the system message to
     preserve instruction hierarchy.
+
+    Similar to OpenAI's message transformation approach - normalizes message structure
+    before processing to ensure consistent handling.
     """
     normalized = copy.deepcopy(messages)
 
+    # Find or create system message
     system_index: Optional[int] = None
     for idx, msg in enumerate(normalized):
         if msg.get("role") == "system":
@@ -601,6 +630,8 @@ def _normalize_system_reminders(messages: List[Dict[str, Any]]) -> List[Dict[str
 
     system_message = normalized[system_index]
     sys_content = system_message.get("content")
+
+    # Normalize system message content to list format
     if isinstance(sys_content, list):
         sys_blocks = sys_content
     elif isinstance(sys_content, str):
@@ -614,6 +645,7 @@ def _normalize_system_reminders(messages: List[Dict[str, Any]]) -> List[Dict[str
     reminder_prefix = "<system-reminder>"
     moved_any = False
 
+    # Move system reminders from user messages to system message
     for msg in normalized:
         if msg is system_message:
             continue
@@ -627,7 +659,9 @@ def _normalize_system_reminders(messages: List[Dict[str, Any]]) -> List[Dict[str
                 if isinstance(block, dict) and block.get("type") == "text":
                     text_value = block.get("text", "")
                     if isinstance(text_value, str) and text_value.startswith(reminder_prefix):
-                        sys_blocks.append(block)
+                        # Move to system message, removing cache_control if present
+                        reminder_block = {k: v for k, v in block.items() if k != "cache_control"}
+                        sys_blocks.append(reminder_block)
                         moved_any = True
                         continue
                 kept_blocks.append(block)
@@ -638,6 +672,7 @@ def _normalize_system_reminders(messages: List[Dict[str, Any]]) -> List[Dict[str
                 msg["content"] = ""
                 moved_any = True
 
+    # Clean up empty system message if we inserted it but found no reminders
     if moved_any:
         if not sys_blocks:
             system_message["content"] = ""
@@ -866,7 +901,10 @@ def _inject_tool_prompt_into_messages(
 ) -> List[Dict[str, Any]]:
     """
     Inject tool schemas into the conversation.
-    Adds a system message or prepends to first user message.
+    Adds a system message or appends to existing system message.
+
+    Similar to OpenAI's transform_request which modifies messages in-place,
+    but we create a deep copy to avoid side effects.
     """
     if not tool_prompt:
         return copy.deepcopy(messages)
@@ -874,6 +912,7 @@ def _inject_tool_prompt_into_messages(
     modified_messages = copy.deepcopy(messages)
 
     def _ensure_text_blocks(msg: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Normalize message content to list of blocks."""
         content = msg.get("content")
         if isinstance(content, list):
             return content
@@ -888,6 +927,7 @@ def _inject_tool_prompt_into_messages(
 
     cache_control = {"type": "ephemeral", "ttl": 3600}
 
+    # Append to existing system message or create new one
     if modified_messages and modified_messages[0].get("role") == "system":
         system_message = modified_messages[0]
         blocks = _ensure_text_blocks(system_message)
@@ -900,12 +940,55 @@ def _inject_tool_prompt_into_messages(
             system_message["cache_control"] = cache_control
         return modified_messages
 
+    # Create new system message at the beginning
     modified_messages.insert(0, {
         "role": "system",
         "content": [{"type": "text", "text": tool_prompt}],
         "cache_control": cache_control,
     })
     return modified_messages
+
+
+def _transform_messages(
+    messages: List[Dict[str, Any]],
+    tools: List[ToolSchema],
+    cached_messages: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Transform and merge messages similar to OpenAI's request transformation.
+
+    This is the main entry point for message processing, analogous to:
+    - OpenAI's transform_request() -> _transform_messages() flow
+
+    Steps:
+    1. Normalize system reminders
+    2. Merge with cached conversation history
+    3. Normalize again (in case cached had different structure)
+    4. Inject tool schemas if present
+
+    Args:
+        messages: Incoming messages from client
+        tools: Parsed tool schemas
+        cached_messages: Previously cached conversation (if any)
+
+    Returns:
+        Fully transformed message list ready for Poe API
+    """
+    # Step 1: Normalize incoming messages
+    normalized_incoming = _normalize_system_reminders(messages)
+
+    # Step 2: Merge with cached history
+    merged = _merge_conversations(cached_messages, normalized_incoming)
+
+    # Step 3: Normalize merged result (ensures consistency)
+    merged = _normalize_system_reminders(merged)
+
+    # Step 4: Inject tool schemas if any
+    if tools:
+        tool_prompt = _create_tool_injection_prompt(tools)
+        merged = _inject_tool_prompt_into_messages(merged, tool_prompt)
+
+    return merged
 
 
 def _choose_bot_name(model: str, override_name: Optional[str]) -> str:
@@ -1043,6 +1126,17 @@ class PoeLLM(CustomLLM):
     async def acompletion(self, *args, **kwargs) -> ModelResponse:
         """
         Async non-streaming completion with tool calling support.
+
+        Message processing flow (similar to OpenAI provider):
+        1. Extract parameters and validate
+        2. Parse tools from optional_params
+        3. Generate conversation ID
+        4. Retrieve cached messages
+        5. Transform messages (normalize + merge + inject tools)
+        6. Convert to Poe format and call API
+        7. Parse response and extract tool calls
+        8. Cache updated conversation
+        9. Return ModelResponse
         """
         try:
             # 1. Extract parameters
@@ -1050,32 +1144,33 @@ class PoeLLM(CustomLLM):
             messages: List[Dict[str, Any]] = kwargs.get("messages", []) or []
             api_key: Optional[str] = kwargs.get("api_key")
             base_url: Optional[str] = kwargs.get("api_base") or "https://api.poe.com/bot/"
-            
+
             optional: Dict[str, Any] = (kwargs.get("optional_params") or {}).copy()
             bot_name: str = _choose_bot_name(model, optional.get("bot_name"))
-            
+
             if not api_key:
                 raise CustomLLMError(401, "Missing Poe api_key")
-            
+
             # 2. Parse tools from optional_params
             tools_raw = optional.get("tools", [])
             tools = _parse_tools_from_optional_params(tools_raw) if tools_raw else []
-            
-            sanitized_messages = _normalize_system_reminders(messages)
 
-            # 3. Generate or recover conversation ID
-            conv_id, _ = _generate_conversation_id(sanitized_messages)
-            
-            # 4. Merge cached history with incoming payload
+            # 3. Generate conversation ID from normalized messages
+            # Note: We normalize before ID generation to ensure consistency
+            normalized_for_id = _normalize_system_reminders(messages)
+            conv_id, _ = _generate_conversation_id(normalized_for_id)
+
+            # 4. Retrieve cached messages
             cached_messages: Optional[List[Dict[str, Any]]] = None
             if self.conversation_cache:
                 cached_messages = await self.conversation_cache.get_messages(conv_id)
-            merged_messages = _merge_conversations(cached_messages, sanitized_messages)
-            merged_messages = _normalize_system_reminders(merged_messages)
 
-            # 5. Inject tool schemas if any
-            tool_prompt = _create_tool_injection_prompt(tools) if tools else ""
-            working_messages = _inject_tool_prompt_into_messages(merged_messages, tool_prompt)
+            # 5. Transform messages using centralized function (like OpenAI's transform_request)
+            working_messages = _transform_messages(
+                messages=messages,
+                tools=tools,
+                cached_messages=cached_messages,
+            )
 
             _debug_log_conversation_state(
                 "completion",
@@ -1193,6 +1288,8 @@ class PoeLLM(CustomLLM):
         """
         Async streaming completion with tool calling support.
         Note: Tool calls are only emitted once complete (can't stream partial JSON).
+
+        Uses the same message transformation flow as acompletion for consistency.
         """
         try:
             # Extract parameters (same as non-streaming)
@@ -1200,28 +1297,32 @@ class PoeLLM(CustomLLM):
             messages: List[Dict[str, Any]] = kwargs.get("messages", []) or []
             api_key: Optional[str] = kwargs.get("api_key")
             base_url: Optional[str] = kwargs.get("api_base") or "https://api.poe.com/bot/"
-            
+
             optional: Dict[str, Any] = (kwargs.get("optional_params") or {}).copy()
             bot_name: str = _choose_bot_name(model, optional.get("bot_name"))
-            
+
             if not api_key:
                 raise CustomLLMError(401, "Missing Poe api_key")
-            
+
             # Parse tools and setup messages (same as non-streaming)
             tools_raw = optional.get("tools", [])
             tools = _parse_tools_from_optional_params(tools_raw) if tools_raw else []
-            
-            sanitized_messages = _normalize_system_reminders(messages)
 
-            conv_id, _ = _generate_conversation_id(sanitized_messages)
+            # Generate conversation ID from normalized messages
+            normalized_for_id = _normalize_system_reminders(messages)
+            conv_id, _ = _generate_conversation_id(normalized_for_id)
+
+            # Retrieve cached messages
             cached_messages: Optional[List[Dict[str, Any]]] = None
             if self.conversation_cache:
                 cached_messages = await self.conversation_cache.get_messages(conv_id)
-            merged_messages = _merge_conversations(cached_messages, sanitized_messages)
-            merged_messages = _normalize_system_reminders(merged_messages)
 
-            tool_prompt = _create_tool_injection_prompt(tools) if tools else ""
-            working_messages = _inject_tool_prompt_into_messages(merged_messages, tool_prompt)
+            # Transform messages using centralized function (like OpenAI's transform_request)
+            working_messages = _transform_messages(
+                messages=messages,
+                tools=tools,
+                cached_messages=cached_messages,
+            )
 
             _debug_log_conversation_state(
                 "streaming",
