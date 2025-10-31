@@ -101,13 +101,8 @@ class CustomLLMError(Exception):
         self.message = message
 
 
-@dataclass
-class ToolSchema:
-    """Compressed tool schema for prompt injection."""
-    name: str
-    type: str
-    parameters: Dict[str, Any]
-    required: List[str]
+# Note: ToolSchema dataclass removed - we now use Dict[str, Any] directly
+# to preserve all fields including description
 
 
 @dataclass
@@ -222,70 +217,26 @@ def _extract_text(content: Any) -> str:
     return str(content)
 
 
-def _parse_tools_from_optional_params(tools: List[Dict[str, Any]]) -> List[ToolSchema]:
+def _parse_tools_from_optional_params(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
-    Parse tools from optional_params and create compressed schemas.
-    
-    Input: Full Anthropic tool definition with descriptions
-    Output: Compressed schema without verbose descriptions
+    Parse tools from optional_params, preserving ALL fields without filtering.
+
+    Input: Full Anthropic tool definition
+    Output: Complete tool schemas with all properties preserved
     """
-    parsed_tools = []
-    
-    for tool in tools:
-        if tool.get("type") != "function":
-            continue
-        
-        func = tool.get("function", {})
-        name = func.get("name", "")
-        parameters = func.get("parameters", {})
-        
-        if not name:
-            continue
-        
-        # Extract only essential parameter info (no descriptions)
-        compressed_params = {
-            "type": parameters.get("type", "object"),
-            "properties": {}
-        }
-        
-        props = parameters.get("properties", {})
-        for prop_name, prop_def in props.items():
-            compressed_params["properties"][prop_name] = {
-                "type": prop_def.get("type", "string")
-            }
-            # Keep enum if present (important for validation)
-            if "enum" in prop_def:
-                compressed_params["properties"][prop_name]["enum"] = prop_def["enum"]
-        
-        parsed_tools.append(ToolSchema(
-            name=name,
-            type="function",
-            parameters=compressed_params,
-            required=parameters.get("required", [])
-        ))
-    
-    return parsed_tools
+    return tools
 
 
-def _create_tool_injection_prompt(tools: List[ToolSchema]) -> str:
+def _create_tool_injection_prompt(tools: List[Dict[str, Any]]) -> str:
     """
     Create a system prompt that injects tool schemas and instructs
     the model to output JSON function calls.
     """
     if not tools:
         return ""
-    
-    tools_json = [
-        {
-            "name": t.name,
-            "type": t.type,
-            "parameters": t.parameters,
-            "required": t.required
-        }
-        for t in tools
-    ]
-    
-    tools_compact = json.dumps(tools_json, separators=(",", ":"), ensure_ascii=True)
+
+    # Convert tools to compact JSON format
+    tools_compact = json.dumps(tools, separators=(",", ":"), ensure_ascii=True)
 
     prompt = f"""# Available Tools
 
